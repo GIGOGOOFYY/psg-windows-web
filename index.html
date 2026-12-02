@@ -4960,18 +4960,25 @@ function calcWindow(w){
   // hardware item (e.g. Sliding Wheels: 2 wheels per shutter) scale with the window instead of being a
   // flat count that's only right for whatever shutter qty it happened to be typed in for.
   const shutterCount=Math.max(1,nSh2);
+  // hinge_qty = total hinge count across the whole window (per-shutter hinge count × shutterCount),
+  // the SAME computation the dedicated "Hinges (<type>)" line item below uses — hoisted here so a
+  // formula like Cut Screw's hinge_qty*3 (3 screws per hinge) can reference it too, instead of
+  // duplicating (and risking drifting from) that per-shutter-count rule. Only meaningful for
+  // casement/awning (incl. +fixed) with a hinge selected; 0 otherwise (sliding/fixed have no hinges).
+  const hingeQtyPerShutter = w.hinge ? (w.hinge==='HC-320'?2:(OH<=5?3:(OH<=8?4:5))) : 0;
+  const hingeTotalQty = hingeQtyPerShutter*shutterCount;
   const evalQty=(qty)=>{
     if(typeof qty==='number') return qty;
     const s=String(qty).replace(/\s/g,'');
     // keyword[*or x multiplier][+or- constant] — e.g. shutter_count*8+40 (8 rivets per shutter corner
     // plus a flat 40 for the outer frame's own corners, which don't scale with shutter count).
-    const m=s.match(/^(outer_perim|shutter_perim|net_perim|outer_area|shutter_area|net_area|net_height|net_width|net_count|shutter_count)(?:[*x]([\d.]+))?([+-][\d.]+)?$/i);
+    const m=s.match(/^(outer_perim|shutter_perim|net_perim|outer_area|shutter_area|net_area|net_height|net_width|net_count|shutter_count|hinge_qty)(?:[*x]([\d.]+))?([+-][\d.]+)?$/i);
     if(!m) return num(s)||0;
     const kw=m[1].toLowerCase();
     const base=kw==='outer_perim'?outerPerim:kw==='shutter_perim'?shutPerim:kw==='net_perim'?netPerim
       :kw==='outer_area'?outerAreaSft:kw==='shutter_area'?shutAreaSft
       :kw==='net_area'?netAreaSft:kw==='net_height'?netHeightRft:kw==='net_width'?netWidthRft
-      :kw==='net_count'?netShutterCnt:kw==='shutter_count'?shutterCount:0;
+      :kw==='net_count'?netShutterCnt:kw==='shutter_count'?shutterCount:kw==='hinge_qty'?hingeTotalQty:0;
     return base*(m[2]?parseFloat(m[2]):1) + (m[3]?parseFloat(m[3]):0);
   };
   if(wtype!=='fixed'){
@@ -4993,8 +5000,7 @@ function calcWindow(w){
     // total. Also widened to the +fixed combo types, which have the same openable-shutter hinges/stays.
     if(w.hinge==='J3'||w.hinge==='J4') addHw('Peg Stay (FC-310)',shutterCount,num((DB.rates.hinges||{})['FC-310']||accRate('FC-310')),'pc');
     if((wtype==='casement'||wtype==='awning'||wtype==='casement+fixed'||wtype==='awning+fixed') && w.hinge){
-      let hq2 = w.hinge==='HC-320'?2:(OH<=5?3:(OH<=8?4:5));
-      addHw('Hinges ('+w.hinge+')',hq2*shutterCount,num((DB.rates.hinges||{})[w.hinge]||accRate(w.hinge)),'pc');
+      addHw('Hinges ('+w.hinge+')',hingeTotalQty,num((DB.rates.hinges||{})[w.hinge]||accRate(w.hinge)),'pc');
     }
     // Net material is now configured in the HW tables with netType filter — no hardcoded line
     // Dedicated net handle (its own, different model from the shutter handle) — a genuinely separate item, so it still gets its own line
@@ -6782,7 +6788,7 @@ function renderRates(){
        <td class="right"><button class="ghost sm danger" onclick="delAcc('${jsq(k)}')">✕</button></td></tr>`).join('')}
      </tbody></table>
      <div class="bd muted" style="font-size:11.5px;padding:6px 16px">
-       <b>Qty formulas:</b> <code>1</code> · <code>outer_area</code> (OH×OW Sft) · <code>shutter_area</code> (SH×SW×shutters Sft) · <code>outer_perim</code> · <code>shutter_perim</code> · <code>net_area</code> (net panels area Sft) · <code>net_perim</code> · <code>net_height</code> · <code>net_width</code> · <code>net_count</code> (no. of net panels) · <code>shutter_count</code> (no. of shutters/panels) · add multiplier: <code>net_area*1.05</code>, <code>shutter_count*2</code> · add a flat constant: <code>shutter_count*8+40</code> (e.g. 8 rivets per shutter corner plus a fixed 40 for the outer frame)<br>
+       <b>Qty formulas:</b> <code>1</code> · <code>outer_area</code> (OH×OW Sft) · <code>shutter_area</code> (SH×SW×shutters Sft) · <code>outer_perim</code> · <code>shutter_perim</code> · <code>net_area</code> (net panels area Sft) · <code>net_perim</code> · <code>net_height</code> · <code>net_width</code> · <code>net_count</code> (no. of net panels) · <code>shutter_count</code> (no. of shutters/panels) · <code>hinge_qty</code> (total hinges on the window, casement/awning only) · add multiplier: <code>net_area*1.05</code>, <code>shutter_count*2</code> · add a flat constant: <code>shutter_count*8+40</code>, <code>hinge_qty*3</code><br>
        <b>Net type</b> — set to <i>FIBER</i> or <i>S.S MESH</i> (or any type you add) so this item only appears when that netting is selected. <i>All</i> = any netting. Blank = always (netting or not). <b>Net only</b> = item hidden unless netting is selected (use with net_area/net_perim formulas).
      </div>
      </div></div>
@@ -6853,7 +6859,7 @@ function renderRates(){
        <select id="casHWSel" onchange="renderCasHWTable();if(ERL)restrictRates()">${hwSeriesList(['casement','awning']).map(s=>`<option>${s}</option>`).join('')}</select>
        <button class="sm" onclick="addCasHWItem()">+ Add Item</button>
      </div>
-     <div class="bd muted" style="font-size:11.5px;padding:6px 16px">Per-series hardware for Casement &amp; Awning windows. Qty formulas: <code>outer_perim</code>, <code>shutter_perim</code>, <code>outer_area</code>, <code>shutter_area</code>.</div>
+     <div class="bd muted" style="font-size:11.5px;padding:6px 16px">Per-series hardware for Casement &amp; Awning windows. Qty formulas: <code>outer_perim</code>, <code>shutter_perim</code>, <code>outer_area</code>, <code>shutter_area</code>, <code>shutter_count</code> (no. of shutters), <code>hinge_qty</code> (total hinges on the window — e.g. Cut Screw: <code>hinge_qty*3</code> for 3 screws per hinge) — multiplier and flat add-on both work, e.g. <code>shutter_count*8+40</code>.</div>
      <div id="casHWTable" style="overflow:auto"></div>
    </div>
    <div class="card" style="margin-top:16px">
