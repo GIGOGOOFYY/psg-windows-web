@@ -4963,14 +4963,16 @@ function calcWindow(w){
   const evalQty=(qty)=>{
     if(typeof qty==='number') return qty;
     const s=String(qty).replace(/\s/g,'');
-    const m=s.match(/^(outer_perim|shutter_perim|net_perim|outer_area|shutter_area|net_area|net_height|net_width|net_count|shutter_count)(?:[*x]([\d.]+))?$/i);
+    // keyword[*or x multiplier][+or- constant] — e.g. shutter_count*8+40 (8 rivets per shutter corner
+    // plus a flat 40 for the outer frame's own corners, which don't scale with shutter count).
+    const m=s.match(/^(outer_perim|shutter_perim|net_perim|outer_area|shutter_area|net_area|net_height|net_width|net_count|shutter_count)(?:[*x]([\d.]+))?([+-][\d.]+)?$/i);
     if(!m) return num(s)||0;
     const kw=m[1].toLowerCase();
     const base=kw==='outer_perim'?outerPerim:kw==='shutter_perim'?shutPerim:kw==='net_perim'?netPerim
       :kw==='outer_area'?outerAreaSft:kw==='shutter_area'?shutAreaSft
       :kw==='net_area'?netAreaSft:kw==='net_height'?netHeightRft:kw==='net_width'?netWidthRft
       :kw==='net_count'?netShutterCnt:kw==='shutter_count'?shutterCount:0;
-    return base*(m[2]?parseFloat(m[2]):1);
+    return base*(m[2]?parseFloat(m[2]):1) + (m[3]?parseFloat(m[3]):0);
   };
   if(wtype!=='fixed'){
     const hr=w.handle?num(DB.rates.handles[w.handle]||0):0;
@@ -6767,7 +6769,7 @@ function renderRates(){
     <div class="muted">Edit any rate — saves automatically and drives all quotes.</div>
     <button class="ghost sm danger" onclick="if(confirm('Reset ALL rates to workbook defaults?')){resetRates();renderRates();}">Reset to defaults</button></div>
    <div class="card" style="margin-bottom:16px"><div class="hd"><b>Accessories & Hardware</b><button class="sm" onclick="addAccessory()">+ Add</button></div><div class="bd" style="padding:0;overflow:auto">
-     <table><thead><tr><th>Item</th><th>Category</th><th>Unit</th><th class="right">Rate (Rs)</th><th>Apply To</th><th title="Qty formula. Use: 1, outer_area, shutter_area, outer_perim, shutter_perim, net_perim — or with multiplier e.g. outer_area*1.1. Leave — to skip.">Qty Formula</th><th></th></tr></thead><tbody>
+     <table><thead><tr><th>Item</th><th>Category</th><th>Unit</th><th class="right">Rate (Rs)</th><th>Apply To</th><th title="Qty formula. Use: 1, outer_area, shutter_area, outer_perim, shutter_perim, net_perim — or with multiplier e.g. outer_area*1.1, plus an optional flat add-on e.g. shutter_count*8+40. Leave — to skip.">Qty Formula</th><th></th></tr></thead><tbody>
      ${Object.entries(DB.rates.accessories).map(([k,v])=>`<tr>
        <td><input style="max-width:140px" value="${esc(k)}" onchange="renameAcc('${jsq(k)}',this.value)"></td>
        <td class="muted"><input style="max-width:100px" value="${esc(v.category||'')}" onchange="DB.rates.accessories['${jsq(k)}'].category=this.value;save()"></td>
@@ -6776,11 +6778,11 @@ function renderRates(){
        <td class="right"><input style="max-width:100px;text-align:right" type="number" value="${v.rate}" onchange="DB.rates.accessories['${jsq(k)}'].rate=num(this.value);save();toast('Saved')"></td>
        <td><select style="max-width:90px" onchange="DB.rates.accessories['${jsq(k)}'].applyTo=this.value;save()">
          ${['—','All','Casement','Awning','Fixed','Sliding','Casement+Fixed','Awning+Fixed','Sliding+Fixed'].map(t=>`<option ${(v.applyTo||'—')===t?'selected':''}>${t}</option>`).join('')}</select></td>
-       <td><input style="width:130px" value="${esc(v.qtyType||'—')}" placeholder="e.g. outer_area" title="Qty formula: 1, outer_area, shutter_area, outer_perim, shutter_perim, net_perim, or with multiplier e.g. outer_perim*6. Use — to disable." onchange="DB.rates.accessories['${jsq(k)}'].qtyType=this.value.trim();save();toast('Saved')"></td>
+       <td><input style="width:130px" value="${esc(v.qtyType||'—')}" placeholder="e.g. outer_area" title="Qty formula: 1, outer_area, shutter_area, outer_perim, shutter_perim, net_perim, or with multiplier e.g. outer_perim*6, plus an optional flat add-on e.g. shutter_count*8+40. Use — to disable." onchange="DB.rates.accessories['${jsq(k)}'].qtyType=this.value.trim();save();toast('Saved')"></td>
        <td class="right"><button class="ghost sm danger" onclick="delAcc('${jsq(k)}')">✕</button></td></tr>`).join('')}
      </tbody></table>
      <div class="bd muted" style="font-size:11.5px;padding:6px 16px">
-       <b>Qty formulas:</b> <code>1</code> · <code>outer_area</code> (OH×OW Sft) · <code>shutter_area</code> (SH×SW×shutters Sft) · <code>outer_perim</code> · <code>shutter_perim</code> · <code>net_area</code> (net panels area Sft) · <code>net_perim</code> · <code>net_height</code> · <code>net_width</code> · <code>net_count</code> (no. of net panels) · <code>shutter_count</code> (no. of shutters/panels) · add multiplier: <code>net_area*1.05</code>, <code>shutter_count*2</code><br>
+       <b>Qty formulas:</b> <code>1</code> · <code>outer_area</code> (OH×OW Sft) · <code>shutter_area</code> (SH×SW×shutters Sft) · <code>outer_perim</code> · <code>shutter_perim</code> · <code>net_area</code> (net panels area Sft) · <code>net_perim</code> · <code>net_height</code> · <code>net_width</code> · <code>net_count</code> (no. of net panels) · <code>shutter_count</code> (no. of shutters/panels) · add multiplier: <code>net_area*1.05</code>, <code>shutter_count*2</code> · add a flat constant: <code>shutter_count*8+40</code> (e.g. 8 rivets per shutter corner plus a fixed 40 for the outer frame)<br>
        <b>Net type</b> — set to <i>FIBER</i> or <i>S.S MESH</i> (or any type you add) so this item only appears when that netting is selected. <i>All</i> = any netting. Blank = always (netting or not). <b>Net only</b> = item hidden unless netting is selected (use with net_area/net_perim formulas).
      </div>
      </div></div>
