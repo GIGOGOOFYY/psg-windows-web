@@ -4973,20 +4973,49 @@ function calcWindow(w){
   // depend on evaluation order or scope of code elsewhere in this function.
   const _hwCat=(DB.rates.catalogue||[]).find(c=>c.code===w.code);
   const dividerQtyTotal=Math.max(0,num(_hwCat&&_hwCat.dividerQty)||0);
+  // height_step / width_step = per-SIDE screw-style step count for a corner/edge fastener whose count
+  // depends on how long the run is, independently for height vs width (e.g. Cut Screw 3"x10: 2/side
+  // for a 2-3ft run, jumping to 4/side once that dimension reaches 4ft, then +2/side every further 2ft
+  // on that SAME dimension — a window that's only gotten taller, not wider, only moves height_step).
+  // Each pair of sides is driven by its own dimension: left/right run along the height, top/bottom
+  // run along the width — so a formula like height_step*2+width_step*2 gives the window's full count.
+  const screwStepQty=(ft)=>{ const d=Math.max(2,num(ft)); return 2*(Math.floor((d-2)/2)+1); };
+  const heightStepQty=screwStepQty(OH), widthStepQty=screwStepQty(OW);
+  // Qty Formula keyword list — single source of truth for both the evaluator below and its term regex.
+  const QTY_KEYWORDS='outer_perim|shutter_perim|net_perim|outer_area|shutter_area|net_area|net_height|net_width|net_count|shutter_count|hinge_qty|divider_qty|height_step|width_step';
+  const qtyKeywordValue=(kw)=>(
+    kw==='outer_perim'?outerPerim:kw==='shutter_perim'?shutPerim:kw==='net_perim'?netPerim
+    :kw==='outer_area'?outerAreaSft:kw==='shutter_area'?shutAreaSft
+    :kw==='net_area'?netAreaSft:kw==='net_height'?netHeightRft:kw==='net_width'?netWidthRft
+    :kw==='net_count'?netShutterCnt:kw==='shutter_count'?shutterCount:kw==='hinge_qty'?hingeTotalQty
+    :kw==='divider_qty'?dividerQtyTotal:kw==='height_step'?heightStepQty:kw==='width_step'?widthStepQty:0);
+  const QTY_TERM_RE=new RegExp(`^(${QTY_KEYWORDS})(?:[*x]([\\d.]+))?$`,'i');
   const evalQty=(qty)=>{
     if(typeof qty==='number') return qty;
     const s=String(qty).replace(/\s/g,'');
-    // keyword[*or x multiplier][+or- constant] — e.g. shutter_count*8+40 (8 rivets per shutter corner
-    // plus a flat 40 for the outer frame's own corners, which don't scale with shutter count).
-    const m=s.match(/^(outer_perim|shutter_perim|net_perim|outer_area|shutter_area|net_area|net_height|net_width|net_count|shutter_count|hinge_qty|divider_qty)(?:[*x]([\d.]+))?([+-][\d.]+)?$/i);
-    if(!m) return num(s)||0;
-    const kw=m[1].toLowerCase();
-    const base=kw==='outer_perim'?outerPerim:kw==='shutter_perim'?shutPerim:kw==='net_perim'?netPerim
-      :kw==='outer_area'?outerAreaSft:kw==='shutter_area'?shutAreaSft
-      :kw==='net_area'?netAreaSft:kw==='net_height'?netHeightRft:kw==='net_width'?netWidthRft
-      :kw==='net_count'?netShutterCnt:kw==='shutter_count'?shutterCount:kw==='hinge_qty'?hingeTotalQty
-      :kw==='divider_qty'?dividerQtyTotal:0;
-    return base*(m[2]?parseFloat(m[2]):1) + (m[3]?parseFloat(m[3]):0);
+    if(!s) return 0;
+    // Sum of signed terms, each either keyword[*or x multiplier] or a bare number — lets a formula
+    // combine more than one keyword (e.g. height_step*2+width_step*2) and keeps every older single-
+    // keyword[+-constant] formula working unchanged (e.g. shutter_count*8+40 splits into the terms
+    // "shutter_count*8" and "+40", the latter being a bare flat constant).
+    const parts=s.match(/[+-]?[^+-]+/g);
+    if(!parts) return num(s)||0;
+    let total=0, matchedAny=false;
+    for(const p of parts){
+      const sign=p[0]==='-'?-1:1;
+      const body=(p[0]==='+'||p[0]==='-')?p.slice(1):p;
+      if(!body) continue;
+      const tm=body.match(QTY_TERM_RE);
+      if(tm){
+        matchedAny=true;
+        total+=sign*qtyKeywordValue(tm[1].toLowerCase())*(tm[2]?parseFloat(tm[2]):1);
+      }else{
+        const n=parseFloat(body);
+        if(isNaN(n)) return num(s)||0; // unrecognized term anywhere — fall back to legacy plain-number parse
+        matchedAny=true; total+=sign*n;
+      }
+    }
+    return matchedAny?total:(num(s)||0);
   };
   if(wtype!=='fixed'){
     const hr=w.handle?num(DB.rates.handles[w.handle]||0):0;
@@ -6795,7 +6824,7 @@ function renderRates(){
        <td class="right"><button class="ghost sm danger" onclick="delAcc('${jsq(k)}')">✕</button></td></tr>`).join('')}
      </tbody></table>
      <div class="bd muted" style="font-size:11.5px;padding:6px 16px">
-       <b>Qty formulas:</b> <code>1</code> · <code>outer_area</code> (OH×OW Sft) · <code>shutter_area</code> (SH×SW×shutters Sft) · <code>outer_perim</code> · <code>shutter_perim</code> · <code>net_area</code> (net panels area Sft) · <code>net_perim</code> · <code>net_height</code> · <code>net_width</code> · <code>net_count</code> (no. of net panels) · <code>shutter_count</code> (no. of shutters/panels) · <code>hinge_qty</code> (total hinges on the window, casement/awning only) · <code>divider_qty</code> (the catalogue code's own Divider Qty count) · add multiplier: <code>net_area*1.05</code>, <code>shutter_count*2</code> · add a flat constant: <code>shutter_count*8+40</code>, <code>hinge_qty*3</code>, <code>divider_qty*8</code><br>
+       <b>Qty formulas:</b> <code>1</code> · <code>outer_area</code> (OH×OW Sft) · <code>shutter_area</code> (SH×SW×shutters Sft) · <code>outer_perim</code> · <code>shutter_perim</code> · <code>net_area</code> (net panels area Sft) · <code>net_perim</code> · <code>net_height</code> · <code>net_width</code> · <code>net_count</code> (no. of net panels) · <code>shutter_count</code> (no. of shutters/panels) · <code>hinge_qty</code> (total hinges on the window, casement/awning only) · <code>divider_qty</code> (the catalogue code's own Divider Qty count) · <code>height_step</code> / <code>width_step</code> (per-side screw-step count — 2/side for a 2-3ft run, 4/side at 4ft, then +2/side every further 2ft, each dimension independent) · add multiplier: <code>net_area*1.05</code>, <code>shutter_count*2</code> · add a flat constant: <code>shutter_count*8+40</code>, <code>hinge_qty*3</code>, <code>divider_qty*8</code>, <code>height_step*2+width_step*2</code><br>
        <b>Net type</b> — set to <i>FIBER</i> or <i>S.S MESH</i> (or any type you add) so this item only appears when that netting is selected. <i>All</i> = any netting. Blank = always (netting or not). <b>Net only</b> = item hidden unless netting is selected (use with net_area/net_perim formulas).
      </div>
      </div></div>
@@ -6866,7 +6895,7 @@ function renderRates(){
        <select id="casHWSel" onchange="renderCasHWTable();if(ERL)restrictRates()">${hwSeriesList(['casement','awning']).map(s=>`<option>${s}</option>`).join('')}</select>
        <button class="sm" onclick="addCasHWItem()">+ Add Item</button>
      </div>
-     <div class="bd muted" style="font-size:11.5px;padding:6px 16px">Per-series hardware for Casement &amp; Awning windows. Qty formulas: <code>outer_perim</code>, <code>shutter_perim</code>, <code>outer_area</code>, <code>shutter_area</code>, <code>shutter_count</code> (no. of shutters), <code>hinge_qty</code> (total hinges on the window — e.g. Cut Screw (Counter Sink) 0.75x10: <code>hinge_qty*3</code> for 3 screws per hinge), <code>divider_qty</code> (the code's own Divider Qty count — e.g. Cut Screw 2"x10: <code>divider_qty*8</code> for 8 screws per divider) — multiplier and flat add-on both work, e.g. <code>shutter_count*8+40</code>.</div>
+     <div class="bd muted" style="font-size:11.5px;padding:6px 16px">Per-series hardware for Casement &amp; Awning windows. Qty formulas: <code>outer_perim</code>, <code>shutter_perim</code>, <code>outer_area</code>, <code>shutter_area</code>, <code>shutter_count</code> (no. of shutters), <code>hinge_qty</code> (total hinges on the window — e.g. Cut Screw (Counter Sink) 0.75x10: <code>hinge_qty*3</code> for 3 screws per hinge), <code>divider_qty</code> (the code's own Divider Qty count — e.g. Cut Screw 2"x10: <code>divider_qty*8</code> for 8 screws per divider), <code>height_step</code> / <code>width_step</code> (per-side step count that grows with that one dimension only — 2/side for 2-3ft, 4/side at 4ft, +2/side every further 2ft — e.g. Cut Screw 3"x10: <code>height_step*2+width_step*2</code> for 2 sides driven by height and 2 by width) — multiplier and flat add-on both work, e.g. <code>shutter_count*8+40</code>, and two keywords can be combined with +, e.g. <code>height_step*2+width_step*2</code>.</div>
      <div id="casHWTable" style="overflow:auto"></div>
    </div>
    <div class="card" style="margin-top:16px">
