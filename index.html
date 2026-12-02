@@ -4981,14 +4981,38 @@ function calcWindow(w){
   // run along the width — so a formula like height_step*2+width_step*2 gives the window's full count.
   const screwStepQty=(ft)=>{ const d=Math.max(2,num(ft)); return 2*(Math.floor((d-2)/2)+1); };
   const heightStepQty=screwStepQty(OH), widthStepQty=screwStepQty(OW);
+  // Grid-aware open/fixed cell geometry — the SAME per-cell grid dsGeometry uses to draw the Design
+  // Summary (handles merged cells, a manual Elevation Layout Override, and every divider pattern),
+  // rather than a simplistic side-columns+transom guess. Used below to correctly price glass for
+  // casement+fixed/awning+fixed/sliding+fixed combo windows (any layout, L-shaped fixed sections
+  // included), and exposed as the fixed_perim keyword for Glass Rubber or any other formula that
+  // should also cover the fixed panes' own edge (e.g. shutter_perim+fixed_perim). Scoped to combo
+  // wtypes only — plain casement/awning/sliding and pure "fixed" keep their existing behavior.
+  function _gridCellAreas(geo){
+    let openAreaMm2=0, openPerimMm=0, fixedAreaMm2=0, fixedPerimMm=0, openCount=0, fixedCount=0;
+    const _add=(wMm,hMm,open)=>{
+      const ww=Math.max(0,wMm), hh=Math.max(0,hMm), area=ww*hh, perim=2*(ww+hh);
+      if(open){ openAreaMm2+=area; openPerimMm+=perim; openCount++; } else { fixedAreaMm2+=area; fixedPerimMm+=perim; fixedCount++; }
+    };
+    if(geo.grid){ geo.grid.cells.forEach(c=>_add(c.x2Mm-c.xMm, c.y2Mm-c.yMm, c.open)); }
+    else if(geo.columns){ geo.columns.forEach(col=>col.cells.forEach(cell=>_add(col.wMm, cell.hMm, cell.open))); }
+    else if(geo.rows){ geo.rows.forEach(row=>row.cells.forEach(cell=>_add(cell.wMm, row.hMm, cell.open))); }
+    else { const nC=geo.colsMm.length, nR=geo.rowsMm.length; for(let r=0;r<nR;r++) for(let c=0;c<nC;c++) _add(geo.colsMm[c], geo.rowsMm[r], !!(geo.openableGrid[r]&&geo.openableGrid[r][c])); }
+    return {openAreaMm2,openPerimMm,fixedAreaMm2,fixedPerimMm,openCount,fixedCount};
+  }
+  const _wtypeForGeo=w.wtype||'casement';
+  const _isComboForGeo=_wtypeForGeo==='casement+fixed'||_wtypeForGeo==='awning+fixed'||_wtypeForGeo==='sliding+fixed';
+  const gridCells=_isComboForGeo?_gridCellAreas(dsGeometry(w)):null;
+  const fixedPerimQty=gridCells?(gridCells.fixedPerimMm/304.8):0;
   // Qty Formula keyword list — single source of truth for both the evaluator below and its term regex.
-  const QTY_KEYWORDS='outer_perim|shutter_perim|net_perim|outer_area|shutter_area|net_area|net_height|net_width|net_count|shutter_count|hinge_qty|divider_qty|height_step|width_step';
+  const QTY_KEYWORDS='outer_perim|shutter_perim|net_perim|outer_area|shutter_area|net_area|net_height|net_width|net_count|shutter_count|hinge_qty|divider_qty|height_step|width_step|fixed_perim';
   const qtyKeywordValue=(kw)=>(
     kw==='outer_perim'?outerPerim:kw==='shutter_perim'?shutPerim:kw==='net_perim'?netPerim
     :kw==='outer_area'?outerAreaSft:kw==='shutter_area'?shutAreaSft
     :kw==='net_area'?netAreaSft:kw==='net_height'?netHeightRft:kw==='net_width'?netWidthRft
     :kw==='net_count'?netShutterCnt:kw==='shutter_count'?shutterCount:kw==='hinge_qty'?hingeTotalQty
-    :kw==='divider_qty'?dividerQtyTotal:kw==='height_step'?heightStepQty:kw==='width_step'?widthStepQty:0);
+    :kw==='divider_qty'?dividerQtyTotal:kw==='height_step'?heightStepQty:kw==='width_step'?widthStepQty
+    :kw==='fixed_perim'?fixedPerimQty:0);
   const QTY_TERM_RE=new RegExp(`^(${QTY_KEYWORDS})(?:[*x]([\\d.]+))?$`,'i');
   const evalQty=(qty)=>{
     if(typeof qty==='number') return qty;
@@ -5121,19 +5145,12 @@ function calcWindow(w){
       const _fixTot=_nCols*_nRows;
       _addGlassLine('(Fixed'+(_fixTot>1?' ×'+_fixTot:'')+')',_OW*_OH);
     } else if(_isCombo){
-      // (a) Shutter glass
-      _addGlassLine('(Shutter'+(_nSh>1?' ×'+_nSh:'')+')',_SW*_SH*_nSh);
-      // (b) Side-fixed glass: fixed columns beside the shutters
-      const _fixColW=_OW-_nSh*_SW;
-      const _fixCols=Math.max(0,_nCols-_nSh);
-      if(_fixCols>0&&_fixColW>0.002){
-        const _fixPanes=_fixCols*_nRows;
-        _addGlassLine('(Fixed'+(_fixPanes>1?' ×'+_fixPanes:'')+')',_fixColW*_SH);
-      }
-      // (c) Transom glass: fixed section above shutters when OH > SH
-      const _transH=_OH-_SH;
-      if(_transH>0.002){
-        _addGlassLine('(Transom)',_OW*_transH);
+      // Grid-aware: sum the REAL open-cell area (Shutter) and closed-cell area (Fixed) from the same
+      // per-cell grid the Design Summary draws — correct for any layout, merges and L-shaped fixed
+      // sections included, replacing the old side-columns+transom rectangle guess.
+      _addGlassLine('(Shutter'+(gridCells.openCount>1?' ×'+gridCells.openCount:'')+')', gridCells.openAreaMm2/92903.04);
+      if(gridCells.fixedCount>0){
+        _addGlassLine('(Fixed'+(gridCells.fixedCount>1?' ×'+gridCells.fixedCount:'')+')', gridCells.fixedAreaMm2/92903.04);
       }
     } else {
       // Casement / awning / sliding — shutter panes only
@@ -6824,7 +6841,7 @@ function renderRates(){
        <td class="right"><button class="ghost sm danger" onclick="delAcc('${jsq(k)}')">✕</button></td></tr>`).join('')}
      </tbody></table>
      <div class="bd muted" style="font-size:11.5px;padding:6px 16px">
-       <b>Qty formulas:</b> <code>1</code> · <code>outer_area</code> (OH×OW Sft) · <code>shutter_area</code> (SH×SW×shutters Sft) · <code>outer_perim</code> · <code>shutter_perim</code> · <code>net_area</code> (net panels area Sft) · <code>net_perim</code> · <code>net_height</code> · <code>net_width</code> · <code>net_count</code> (no. of net panels) · <code>shutter_count</code> (no. of shutters/panels) · <code>hinge_qty</code> (total hinges on the window, casement/awning only) · <code>divider_qty</code> (the catalogue code's own Divider Qty count) · <code>height_step</code> / <code>width_step</code> (per-side screw-step count — 2/side for a 2-3ft run, 4/side at 4ft, then +2/side every further 2ft, each dimension independent) · add multiplier: <code>net_area*1.05</code>, <code>shutter_count*2</code> · add a flat constant: <code>shutter_count*8+40</code>, <code>hinge_qty*3</code>, <code>divider_qty*8</code>, <code>height_step*2+width_step*2</code><br>
+       <b>Qty formulas:</b> <code>1</code> · <code>outer_area</code> (OH×OW Sft) · <code>shutter_area</code> (SH×SW×shutters Sft) · <code>outer_perim</code> · <code>shutter_perim</code> · <code>net_area</code> (net panels area Sft) · <code>net_perim</code> · <code>net_height</code> · <code>net_width</code> · <code>net_count</code> (no. of net panels) · <code>shutter_count</code> (no. of shutters/panels) · <code>hinge_qty</code> (total hinges on the window, casement/awning only) · <code>divider_qty</code> (the catalogue code's own Divider Qty count) · <code>height_step</code> / <code>width_step</code> (per-side screw-step count — 2/side for a 2-3ft run, 4/side at 4ft, then +2/side every further 2ft, each dimension independent) · <code>fixed_perim</code> (the real fixed-pane perimeter, Fixed/Casement/Awning/Sliding combo windows only — e.g. Glass Rubber: <code>shutter_perim+fixed_perim</code> to seal the fixed glass too) · usable in any hardware table, any series — not tied to Casement & Awning · add multiplier: <code>net_area*1.05</code>, <code>shutter_count*2</code> · add a flat constant: <code>shutter_count*8+40</code>, <code>hinge_qty*3</code>, <code>divider_qty*8</code>, <code>height_step*2+width_step*2</code><br>
        <b>Net type</b> — set to <i>FIBER</i> or <i>S.S MESH</i> (or any type you add) so this item only appears when that netting is selected. <i>All</i> = any netting. Blank = always (netting or not). <b>Net only</b> = item hidden unless netting is selected (use with net_area/net_perim formulas).
      </div>
      </div></div>
@@ -6903,7 +6920,7 @@ function renderRates(){
        <select id="fixHWSel" onchange="renderFixedHWTable();if(ERL)restrictRates()">${hwSeriesList(['casement','awning','fixed','sliding']).map(s=>`<option>${s}</option>`).join('')}</select>
        <button class="sm" onclick="addFixedHWItem()">+ Add Item</button>
      </div>
-     <div class="bd muted" style="font-size:11.5px;padding:6px 16px">Per-series hardware for Fixed windows (also applied to combo types: Casement+Fixed, Awning+Fixed, Sliding+Fixed). Qty formulas: <code>outer_perim</code>, <code>outer_area</code>.</div>
+     <div class="bd muted" style="font-size:11.5px;padding:6px 16px">Per-series hardware for Fixed windows (also applied to combo types: Casement+Fixed, Awning+Fixed, Sliding+Fixed). Any Qty Formula keyword works here too (not just <code>outer_perim</code>/<code>outer_area</code>) — e.g. <code>fixed_perim</code> is the real fixed-glass-pane perimeter for combo types, grid-aware (correct for merged/L-shaped fixed sections, not a side-columns guess).</div>
      <div id="fixHWTable" style="overflow:auto"></div>
    </div>
    <div class="card" style="margin-top:16px">
