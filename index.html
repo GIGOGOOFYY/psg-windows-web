@@ -5005,18 +5005,37 @@ function calcWindow(w){
   const gridCells=_isComboForGeo?_gridCellAreas(dsGeometry(w)):null;
   const fixedPerimQty=gridCells?(gridCells.fixedPerimMm/304.8):0;
   // Qty Formula keyword list — single source of truth for both the evaluator below and its term regex.
-  const QTY_KEYWORDS='outer_perim|shutter_perim|net_perim|outer_area|shutter_area|net_area|net_height|net_width|net_count|shutter_count|hinge_qty|divider_qty|height_step|width_step|fixed_perim';
+  const QTY_KEYWORDS='outer_perim|shutter_perim|net_perim|outer_area|shutter_area|net_area|net_height|net_width|net_count|shutter_count|hinge_qty|divider_qty|height_step|width_step|fixed_perim|outer_height|outer_width';
   const qtyKeywordValue=(kw)=>(
     kw==='outer_perim'?outerPerim:kw==='shutter_perim'?shutPerim:kw==='net_perim'?netPerim
     :kw==='outer_area'?outerAreaSft:kw==='shutter_area'?shutAreaSft
     :kw==='net_area'?netAreaSft:kw==='net_height'?netHeightRft:kw==='net_width'?netWidthRft
     :kw==='net_count'?netShutterCnt:kw==='shutter_count'?shutterCount:kw==='hinge_qty'?hingeTotalQty
     :kw==='divider_qty'?dividerQtyTotal:kw==='height_step'?heightStepQty:kw==='width_step'?widthStepQty
-    :kw==='fixed_perim'?fixedPerimQty:0);
+    :kw==='fixed_perim'?fixedPerimQty:kw==='outer_height'?OH:kw==='outer_width'?OW:0);
   const QTY_TERM_RE=new RegExp(`^(${QTY_KEYWORDS})(?:[*x]([\\d.]+))?$`,'i');
+  // Conditional: <keyword><op><number>?<trueFormula>:<falseFormula> — a formula can switch between two
+  // (sub-)formulas based on a dimension threshold (e.g. outer_height>=7?1:0 — a part that only applies
+  // to tall windows). trueFormula/falseFormula are themselves run back through evalQty, so either side
+  // can be a bare number or any ordinary keyword formula (nested conditionals included).
+  const QTY_COND_RE=/^([a-zA-Z_]+)\s*(>=|<=|==|!=|>|<)\s*(-?[\d.]+)\s*\?\s*([^:]*):(.*)$/;
+  const QTY_KEYWORD_ONLY_RE=new RegExp(`^(?:${QTY_KEYWORDS})$`,'i');
   const evalQty=(qty)=>{
     if(typeof qty==='number') return qty;
-    const s=String(qty).replace(/\s/g,'');
+    const raw=String(qty).trim();
+    const condM=raw.match(QTY_COND_RE);
+    if(condM){
+      const [,kwRaw,op,numRaw,trueExpr,falseExpr]=condM;
+      const kw=kwRaw.toLowerCase();
+      if(QTY_KEYWORD_ONLY_RE.test(kw)){
+        const lhs=qtyKeywordValue(kw), rhs=parseFloat(numRaw);
+        let cond=false;
+        if(op==='>=') cond=lhs>=rhs; else if(op==='<=') cond=lhs<=rhs; else if(op==='>') cond=lhs>rhs;
+        else if(op==='<') cond=lhs<rhs; else if(op==='==') cond=lhs===rhs; else if(op==='!=') cond=lhs!==rhs;
+        return evalQty(cond?trueExpr.trim():falseExpr.trim());
+      }
+    }
+    const s=raw.replace(/\s/g,'');
     if(!s) return 0;
     // Sum of signed terms, each either keyword[*or x multiplier] or a bare number — lets a formula
     // combine more than one keyword (e.g. height_step*2+width_step*2) and keeps every older single-
@@ -5051,7 +5070,10 @@ function calcWindow(w){
     const netUsesShutterHandle = w.netting && w.netHandleMode==='shutter' && w.handle;
     const effHq = hq + (netUsesShutterHandle?netShQty:0);
     if(w.handle){ const hLabel=[w.lockType,w.handleBrand,w.handle].filter(Boolean).join(', '); addHw(hLabel,effHq,hr,'pc',w.handle);
-      handleAccs.forEach(a=>{ if(a.name && (a.rate||a.qty)) addHw(a.name, (a.qty||1)*effHq, a.rate||0, a.unit||'pc'); }); }
+      // Accessory qty supports the same Qty Formula keywords/conditionals as every other hardware
+      // table (e.g. outer_height>=7?1:0) — not just a flat per-handle multiplier — so a row can switch
+      // itself on/off or scale by window dimension. A bare number keeps working exactly as before.
+      handleAccs.forEach(a=>{ if(a.name && (a.rate||a.qty)){ const aq=(a.qty===0||a.qty==='0')?0:(evalQty(a.qty)||1); addHw(a.name, aq*effHq, a.rate||0, a.unit||'pc'); } }); }
     if(!isSlidingLike && num(w.brush)>0) addHw('Brush',num(w.brush),accRate('Brush'),'rft');
     // Peg Stay and Hinges are per-SHUTTER hardware — every openable shutter needs its own stay and its
     // own set of hinges, regardless of how many handles the window has (handleQty is a separate count,
@@ -5069,7 +5091,7 @@ function calcWindow(w){
       const nhq=(w.netHandleQty===0||w.netHandleQty==='0')?0:(num(w.netHandleQty)||netShQty);
       addHw('Net Handle: '+[w.netHandleBrand,w.netHandle].filter(Boolean).join(', '),nhq,nhr,'pc',w.netHandle);
       const nhAccs=(DB.rates.handleAccessories||{})[w.netHandle]||[];
-      nhAccs.forEach(a=>{ if(a.name && (a.rate||a.qty)) addHw(a.name,(a.qty||1)*nhq,a.rate||0,a.unit||'pc'); });
+      nhAccs.forEach(a=>{ if(a.name && (a.rate||a.qty)){ const aq=(a.qty===0||a.qty==='0')?0:(evalQty(a.qty)||1); addHw(a.name,aq*nhq,a.rate||0,a.unit||'pc'); } });
     }
     // ---- sliding-specific hardware from Rates ----
     const slideHW=((DB.rates.slidingHardware||{})[series]||(SEED.slidingHardware||{})[series]||[]).filter(it=>it.name!=='Latch Lock');
