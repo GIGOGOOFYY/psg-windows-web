@@ -5005,14 +5005,15 @@ function calcWindow(w){
   const gridCells=_isComboForGeo?_gridCellAreas(dsGeometry(w)):null;
   const fixedPerimQty=gridCells?(gridCells.fixedPerimMm/304.8):0;
   // Qty Formula keyword list — single source of truth for both the evaluator below and its term regex.
-  const QTY_KEYWORDS='outer_perim|shutter_perim|net_perim|outer_area|shutter_area|net_area|net_height|net_width|net_count|shutter_count|hinge_qty|divider_qty|height_step|width_step|fixed_perim|outer_height|outer_width';
+  const QTY_KEYWORDS='outer_perim|shutter_perim|net_perim|outer_area|shutter_area|net_area|net_height|net_width|net_count|shutter_count|hinge_qty|divider_qty|height_step|width_step|fixed_perim|outer_height|outer_width|shutter_height|shutter_width';
   const qtyKeywordValue=(kw)=>(
     kw==='outer_perim'?outerPerim:kw==='shutter_perim'?shutPerim:kw==='net_perim'?netPerim
     :kw==='outer_area'?outerAreaSft:kw==='shutter_area'?shutAreaSft
     :kw==='net_area'?netAreaSft:kw==='net_height'?netHeightRft:kw==='net_width'?netWidthRft
     :kw==='net_count'?netShutterCnt:kw==='shutter_count'?shutterCount:kw==='hinge_qty'?hingeTotalQty
     :kw==='divider_qty'?dividerQtyTotal:kw==='height_step'?heightStepQty:kw==='width_step'?widthStepQty
-    :kw==='fixed_perim'?fixedPerimQty:kw==='outer_height'?OH:kw==='outer_width'?OW:0);
+    :kw==='fixed_perim'?fixedPerimQty:kw==='outer_height'?OH:kw==='outer_width'?OW
+    :kw==='shutter_height'?SH:kw==='shutter_width'?SW:0);
   const QTY_TERM_RE=new RegExp(`^(${QTY_KEYWORDS})(?:[*x]([\\d.]+))?$`,'i');
   // Conditional: <keyword><op><number>?<trueFormula>:<falseFormula> — a formula can switch between two
   // (sub-)formulas based on a dimension threshold (e.g. outer_height>=7?1:0 — a part that only applies
