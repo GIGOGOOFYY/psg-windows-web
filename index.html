@@ -5552,49 +5552,127 @@ function calcCutPlan(q){
       gr.pieces.forEach(p=>{ for(let i=0;i<p.cnt;i++) pool[key].items.push({len:p.len,window:wi,label,winName,tag:(p.tags&&p.tags[i])||null}); });
     });
   });
-  // Manual stock-length override: q.barLenOverride[series|profile] = forced ft, set via setBarLenOverride
-  // (Production tab's per-profile dropdown). Absent/falsy = Auto (bestBar picks whichever stock length
-  // wastes least, as before). Only lengths that can actually fit this profile's longest cut piece are
-  // ever offered in that dropdown (see stockOpts below), so a stored override is always feasible here.
+  // Manual stock override: q.barLenOverride[series|profile] is an array of {ft,qty} — the exact stock
+  // the operator actually has on hand for this profile+series (e.g. [{ft:14,qty:10},{ft:18,qty:1},
+  // {ft:16,qty:5}]), set via the Production tab's inventory editor (addInventoryRow/setInventoryRow/
+  // removeInventoryRow, all writing through setBarLenOverride). Absent/empty = Auto (bestBar picks
+  // whichever stock length wastes least, unlimited supply assumed, exactly as before).
+  // A lone number is accepted too for backward compatibility with the single-length override this
+  // feature originally shipped with — normalizeBarInventory treats it as "as much of that one length
+  // as could ever be needed", i.e. the old unlimited-supply forced-length behavior.
   const overrides=q.barLenOverride||{};
   return Object.values(pool).map(grp=>{
     const key=grp.series+'|'+grp.profile;
-    const lenCounts={}; grp.items.forEach(it=>{ lenCounts[it.len]=(lenCounts[it.len]||0)+1; });
-    const pieces=Object.entries(lenCounts).map(([len,cnt])=>({len:+len,cnt}));
-    const maxLenMm=grp.items.length?Math.max(...grp.items.map(it=>it.len)):0;
-    const stockOpts=stockOptions(grp.series).filter(ft=>ft*FT_MM>=maxLenMm);
-    // A stored override can go stale if the window later grows a longer piece than it had when the
-    // length was chosen (the dropdown only ever offers feasible lengths, but old saved data might not
-    // be); guard here too so a stale override can't silently force pieces onto a bar too short for them.
-    const rawForced=overrides[key];
-    const forced=(rawForced&&rawForced*FT_MM>=maxLenMm)?rawForced:undefined;
-    const bb=bestBar(pieces,grp.series,forced);
-    const bins=bb.barMm?packBarsAssign(grp.items,bb.barMm):[];
-    const bars=bins.map((b,bi)=>{ const usedMm=b.items.reduce((s,it)=>s+it.len,0), wasteMm=bb.barMm-usedMm;
-      return {index:bi+1,items:b.items,usedMm,wasteMm,wastePct:bb.barMm?wasteMm/bb.barMm*100:0}; });
-    return {series:grp.series,profile:grp.profile,sectionName:grp.sectionName,barFt:bb.ft,bars,totalBars:bars.length,
-      ovKey:key,stockOpts,isManual:!!forced};
+    const stockOpts=stockOptions(grp.series);
+    const inv=normalizeBarInventory(overrides[key]);
+    let bars,shortfall=[],shortfallSuggestion=null;
+    if(inv.length){
+      // Manual: pack onto the operator's own limited stock. Whatever doesn't fit becomes shortfall,
+      // and shortfallSuggestion is the least-wasteful length to buy/cut more of for exactly that remainder.
+      const packed=packBarsInventory(grp.items,inv);
+      bars=packed.bins.map((b,bi)=>{ const usedMm=b.items.reduce((s,it)=>s+it.len,0), wasteMm=b.barMm-usedMm;
+        return {index:bi+1,barFt:b.ft,items:b.items,usedMm,wasteMm,wastePct:wasteMm/b.barMm*100}; });
+      shortfall=packed.shortfall;
+      if(shortfall.length){
+        const lenCounts={}; shortfall.forEach(it=>{ lenCounts[it.len]=(lenCounts[it.len]||0)+1; });
+        const pieces=Object.entries(lenCounts).map(([len,cnt])=>({len:+len,cnt}));
+        shortfallSuggestion=bestBar(pieces,grp.series);
+      }
+    } else {
+      // Auto: unchanged from before — free search over every candidate stock length, unlimited supply.
+      const lenCounts={}; grp.items.forEach(it=>{ lenCounts[it.len]=(lenCounts[it.len]||0)+1; });
+      const pieces=Object.entries(lenCounts).map(([len,cnt])=>({len:+len,cnt}));
+      const bb=bestBar(pieces,grp.series);
+      const bins=bb.barMm?packBarsAssign(grp.items,bb.barMm):[];
+      bars=bins.map((b,bi)=>{ const usedMm=b.items.reduce((s,it)=>s+it.len,0), wasteMm=bb.barMm-usedMm;
+        return {index:bi+1,barFt:bb.ft,items:b.items,usedMm,wasteMm,wastePct:bb.barMm?wasteMm/bb.barMm*100:0}; });
+    }
+    return {series:grp.series,profile:grp.profile,sectionName:grp.sectionName,bars,totalBars:bars.length,
+      ovKey:key,stockOpts,isManual:inv.length>0,inventory:inv,shortfall,shortfallSuggestion};
   }).sort((a,b)=>(a.series+a.profile).localeCompare(b.series+b.profile));
 }
-// Set/clear a manual stock-length override for one profile+series (ovKey from calcCutPlan's rows).
-// val==='auto' clears it (back to best-wastage auto pick); otherwise it's forced to that exact ft length
-// — but only ever called with a length calcCutPlan already confirmed fits the profile's longest piece
-// (the dropdown only lists feasible lengths), so no fit check is needed here.
+// A stored override is either an array of {ft,qty} rows (the normal, current shape) or a lone number
+// left over from this feature's first version (force one length, unlimited supply). Always returns
+// an array; empty means Auto. qty is clamped to a sane ceiling so a typo (e.g. an extra zero) can't
+// make packBarsInventory build an absurd number of slots.
+function normalizeBarInventory(raw){
+  if(Array.isArray(raw)) return raw.filter(r=>r&&r.ft>0&&r.qty>0).map(r=>({ft:+r.ft,qty:Math.min(500,Math.floor(+r.qty))}));
+  if(typeof raw==='number'&&raw>0) return [{ft:raw,qty:500}];
+  return [];
+}
+// Packs a pooled list of cut pieces onto a quantity-limited inventory of stock bars the operator
+// actually has, using a best-fit-decreasing heuristic: pieces are placed longest-first into whichever
+// already-open bin leaves the least room (minimising wastage), and a new bin is only ever opened from
+// the SMALLEST still-available inventory slot that fits the piece — so larger bars stay in reserve for
+// larger pieces as long as possible. Anything that fits no remaining slot comes back as shortfall.
+function packBarsInventory(items,inventory){
+  const slots=[]; inventory.forEach(inv=>{ for(let i=0;i<inv.qty;i++) slots.push({ft:inv.ft,barMm:inv.ft*FT_MM,used:false}); });
+  slots.sort((a,b)=>a.barMm-b.barMm);
+  const bins=[],shortfall=[];
+  items.slice().sort((a,b)=>(b.len??b)-(a.len??a)).forEach(it=>{
+    const len=it.len??it;
+    let bi=-1,bestRemain=Infinity;
+    bins.forEach((b,i)=>{ if(b.remain>=len-1e-6&&b.remain<bestRemain){ bi=i; bestRemain=b.remain; } });
+    if(bi>=0){ bins[bi].remain-=len; bins[bi].items.push(it); return; }
+    const slot=slots.find(s=>!s.used&&s.barMm>=len-1e-6);
+    if(slot){ slot.used=true; bins.push({ft:slot.ft,barMm:slot.barMm,remain:slot.barMm-len,items:[it]}); return; }
+    shortfall.push(it);
+  });
+  return {bins,shortfall};
+}
+// Add/edit/remove one row of a profile+series's manual stock inventory (ovKey from calcCutPlan's
+// rows), or clear the whole thing back to Auto. All four write through the same normalize-then-save
+// path so the stored shape is always a clean array of {ft,qty}.
 function setBarLenOverride(key,val){
   const q=curr(); if(!q) return;
   if(!q.barLenOverride) q.barLenOverride={};
-  if(val==='auto') delete q.barLenOverride[key]; else q.barLenOverride[key]=+val;
+  if(val==='auto') delete q.barLenOverride[key]; else q.barLenOverride[key]=val;
   save(); cloudSaveQuote(q); renderProduction();
 }
+function addInventoryRow(key,defaultFt){
+  const q=curr(); if(!q) return;
+  if(!q.barLenOverride) q.barLenOverride={};
+  const inv=normalizeBarInventory(q.barLenOverride[key]);
+  inv.push({ft:defaultFt,qty:1});
+  setBarLenOverride(key,inv);
+}
+function setInventoryRow(key,idx,field,val){
+  const q=curr(); if(!q) return;
+  const inv=normalizeBarInventory(q.barLenOverride&&q.barLenOverride[key]);
+  if(!inv[idx]) return;
+  inv[idx][field]=field==='qty'?Math.max(1,Math.floor(num(val)||1)):num(val);
+  setBarLenOverride(key,inv);
+}
+function removeInventoryRow(key,idx){
+  const q=curr(); if(!q) return;
+  const inv=normalizeBarInventory(q.barLenOverride&&q.barLenOverride[key]);
+  inv.splice(idx,1);
+  setBarLenOverride(key,inv.length?inv:'auto');
+}
+// Pure UI show/hide for a profile's inventory editor panel — no app-state write, so it doesn't
+// survive a re-render (which already defaults the panel open whenever that profile has stock rows).
+function toggleInvEditor(domId){ const el=document.getElementById(domId); if(el) el.style.display=(el.style.display==='none')?'block':'none'; }
 /* PROJECT-WIDE BOM: aluminium rows now come straight from calcCutPlan (see above) so the bar
    count/length/wastage shown here always matches the per-bar cut list exactly; this just merges in
-   hardware and glass. */
+   hardware and glass. In manual/inventory mode a profile can use more than one actual bar length at
+   once, so rows are grouped by (profile,barFt) rather than assuming one length per profile — plus one
+   extra isSuggested row per profile when its stock fell short, so the BOM also shows what still needs
+   buying. Suggested bars are NOT included in totalBars (they haven't been cut from yet). */
 function calcBOM(q){
-  const aluRows=calcCutPlan(q).map(grp=>{
-    const barMm=grp.barFt*FT_MM, totalBarMm=grp.totalBars*barMm;
-    const usedMm=grp.bars.reduce((s,b)=>s+b.usedMm,0);
-    return {series:grp.series,profile:grp.profile,bars:grp.totalBars,barFt:grp.barFt,isManual:grp.isManual,
-      wastagePct:totalBarMm?(totalBarMm-usedMm)/totalBarMm*100:0,usedMm:Math.round(usedMm)};
+  const aluRows=[];
+  calcCutPlan(q).forEach(grp=>{
+    const byFt={};
+    grp.bars.forEach(b=>{ if(!byFt[b.barFt]) byFt[b.barFt]={bars:0,usedMm:0}; byFt[b.barFt].bars++; byFt[b.barFt].usedMm+=b.usedMm; });
+    Object.keys(byFt).sort((a,b)=>+a-+b).forEach(ft=>{
+      const agg=byFt[ft], barMm=(+ft)*FT_MM, totalBarMm=agg.bars*barMm;
+      aluRows.push({series:grp.series,profile:grp.profile,bars:agg.bars,barFt:+ft,isManual:grp.isManual,
+        wastagePct:totalBarMm?(totalBarMm-agg.usedMm)/totalBarMm*100:0,usedMm:Math.round(agg.usedMm)});
+    });
+    if(grp.shortfallSuggestion&&grp.shortfallSuggestion.bars){
+      const sg=grp.shortfallSuggestion;
+      aluRows.push({series:grp.series,profile:grp.profile,bars:sg.bars,barFt:sg.ft,isManual:true,isSuggested:true,
+        wastagePct:sg.waste*100,usedMm:null});
+    }
   });
   const hw={};
   (q.windows||[]).forEach(w=>{ const wq=num(w.qty)||1; bomOf(w).forEach(b=>{ const k=b.item+'|'+b.unit; hw[k]=(hw[k]||0)+b.qty*wq; }); });
@@ -5609,7 +5687,7 @@ function calcBOM(q){
   }); });
   const glassRows=Object.values(glMap);
   const totalGlassSqft=+glassRows.reduce((s,g)=>s+g.totalSqft,0).toFixed(2);
-  return {aluRows,hwRows,glassRows,totalBars:aluRows.reduce((s,r)=>s+r.bars,0),totalGlassSqft};
+  return {aluRows,hwRows,glassRows,totalBars:aluRows.filter(r=>!r.isSuggested).reduce((s,r)=>s+r.bars,0),totalGlassSqft};
 }
 
 /* ============================ ROUTER ============================ */
@@ -5808,8 +5886,11 @@ function renderBOM(){
   document.getElementById('subview').innerHTML=`
   <div class="card" style="margin-bottom:14px"><div class="hd"><b>Aluminium — Bill of Materials</b><span class="chip">${bom.totalBars} bars total · whole quotation</span></div>
    <div class="bd" style="padding:0;overflow:auto">${bom.aluRows.length?`<table><thead><tr><th>Profile</th><th>Series</th><th class="center">Bars</th><th class="center">Bar length</th><th class="right">Net rft</th><th class="right">Gross rft</th><th class="right">Wastage</th></tr></thead>
-     <tbody>${bom.aluRows.map(r=>{ const netRft=(r.usedMm/304.8).toFixed(1), grossRft=(r.bars*r.barFt).toFixed(0); return `<tr><td><b>${esc(r.profile)}</b></td><td class="muted">${esc(r.series)}</td>
-       <td class="center"><b>${r.bars}</b></td><td class="center">${r.barFt}ft${r.isManual?' <span class="muted" style="font-size:10px" title="Manually overridden on the Production tab">(manual)</span>':''}</td><td class="right muted">${netRft}</td><td class="right"><b>${grossRft}</b></td><td class="right">${r.wastagePct.toFixed(1)}%</td></tr>`; }).join('')}</tbody>
+     <tbody>${bom.aluRows.map(r=>{ const netRft=r.usedMm==null?'—':(r.usedMm/304.8).toFixed(1), grossRft=(r.bars*r.barFt).toFixed(0);
+       const tag=r.isSuggested?' <span style="font-size:10px;color:var(--amber);font-weight:700" title="Not yet in stock — suggested to cover the shortfall">(need to buy)</span>'
+         :r.isManual?' <span class="muted" style="font-size:10px" title="From the Production tab\'s manual stock inventory">(your stock)</span>':'';
+       return `<tr${r.isSuggested?' style="background:#fff8e1"':''}><td><b>${esc(r.profile)}</b></td><td class="muted">${esc(r.series)}</td>
+       <td class="center"><b>${r.bars}</b></td><td class="center">${r.barFt}ft${tag}</td><td class="right muted">${netRft}</td><td class="right"><b>${grossRft}</b></td><td class="right">${r.isSuggested?'—':r.wastagePct.toFixed(1)+'%'}</td></tr>`; }).join('')}</tbody>
      <tfoot><tr><td colspan="2" class="right"><b>Total bars</b></td><td class="center"><b>${bom.totalBars}</b></td><td colspan="3"></td></tr></tfoot></table>`
      :'<div class="empty">Add windows to generate the BOM.</div>'}</div></div>
   <div class="row">
@@ -6119,23 +6200,44 @@ function renderProduction(){
 
   cutPlan.forEach(prof=>{
     const avgWaste=prof.bars.length?prof.bars.reduce((s,b)=>s+b.wastePct,0)/prof.bars.length:0;
+    // Breakdown of actual bars by length, e.g. "10×14ft + 5×16ft + 1×18ft" — only differs from a single
+    // "X bars of Yft" in manual/inventory mode, since Auto always settles on one length for the group.
+    const byFt={}; prof.bars.forEach(b=>{ byFt[b.barFt]=(byFt[b.barFt]||0)+1; });
+    const breakdown=Object.keys(byFt).sort((a,b)=>+a-+b).map(ft=>`${byFt[ft]}×${ft}ft`).join(' + ');
+    const domId='inv_'+prof.ovKey.replace(/[^a-zA-Z0-9]/g,'_');
+    const shortCnt=prof.shortfall.length;
     html+=`<div style="border-bottom:1px solid var(--line)">
-      <div style="background:var(--panel2);padding:7px 14px;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--line)">
+      <div style="background:var(--panel2);padding:7px 14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-bottom:1px solid var(--line)">
         <span style="font-family:monospace;font-weight:700;font-size:13px;background:var(--accent);color:#fff;padding:1px 8px;border-radius:4px">${esc(prof.profile)}</span>
         <span class="muted" style="font-size:12px">${esc(prof.sectionName)}</span>
-        <span class="muted" style="margin-left:auto;font-size:12px">${prof.totalBars} bar${prof.totalBars!=1?'s':''} of ${prof.barFt}ft · ${avgWaste.toFixed(1)}% avg wastage</span>
-        <select ${fin?'disabled':''} title="${fin?'Finalized — cut list is frozen':'Auto picks whichever stock length wastes least; override to force a specific length you have on hand'}" style="font-size:12px;padding:2px 6px" onchange="setBarLenOverride('${jsq(prof.ovKey)}',this.value)">
-          <option value="auto" ${prof.isManual?'':'selected'}>Auto (best)</option>
-          ${prof.stockOpts.map(ft=>`<option value="${ft}" ${prof.isManual&&prof.barFt===ft?'selected':''}>${ft}ft</option>`).join('')}
-        </select>
+        <span class="muted" style="margin-left:auto;font-size:12px">${prof.totalBars} bar${prof.totalBars!=1?'s':''}${prof.isManual?` (${breakdown||'—'})`:` of ${prof.bars[0]?prof.bars[0].barFt:0}ft`} · ${avgWaste.toFixed(1)}% avg wastage</span>
+        ${fin?'':`<button class="ghost sm" style="font-size:11px;padding:2px 8px" onclick="toggleInvEditor('${domId}')">${prof.isManual?'✎ Edit my stock':'+ Use my stock'}</button>`}
+        ${prof.isManual&&!fin?`<button class="ghost sm" style="font-size:11px;padding:2px 8px" onclick="setBarLenOverride('${jsq(prof.ovKey)}','auto')">↺ Back to Auto</button>`:''}
+      </div>
+      <div id="${esc(domId)}" style="display:${prof.isManual?'block':'none'};padding:8px 14px;background:#fafafa;border-bottom:1px solid var(--line)">
+        <div class="muted" style="font-size:11px;margin-bottom:6px">Enter the stock lengths you actually have on hand for this profile, and how many of each — Production will pack onto those first and tell you if more is needed.</div>
+        ${prof.inventory.map((row,i)=>`<div style="display:flex;gap:8px;align-items:center;margin-bottom:4px">
+          <select ${fin?'disabled':''} style="font-size:12px" onchange="setInventoryRow('${jsq(prof.ovKey)}',${i},'ft',this.value)">
+            ${prof.stockOpts.map(ft=>`<option value="${ft}" ${row.ft===ft?'selected':''}>${ft}ft</option>`).join('')}
+          </select>
+          <input ${fin?'disabled':''} type="number" min="1" step="1" value="${row.qty}" style="width:70px;font-size:12px" onchange="setInventoryRow('${jsq(prof.ovKey)}',${i},'qty',this.value)">
+          <span class="muted" style="font-size:11px">length(s)</span>
+          ${fin?'':`<button class="ghost sm" style="font-size:11px;padding:1px 6px" onclick="removeInventoryRow('${jsq(prof.ovKey)}',${i})">✕</button>`}
+        </div>`).join('')}
+        ${fin?'':`<button class="ghost sm" style="font-size:11px;padding:2px 8px;margin-top:2px" onclick="addInventoryRow('${jsq(prof.ovKey)}',${prof.stockOpts[0]||12})">+ Add length</button>`}
+        ${shortCnt?`<div style="background:#fff3cd;border:1px solid #ffc107;border-radius:6px;padding:6px 10px;margin-top:8px;font-size:12px">
+          <b>⚠ Short by ${shortCnt} piece${shortCnt!=1?'s':''}</b> — the stock entered above doesn't cover everything.
+          ${prof.shortfallSuggestion&&prof.shortfallSuggestion.bars?` Suggest getting <b>${prof.shortfallSuggestion.bars} more bar${prof.shortfallSuggestion.bars!=1?'s':''} of ${prof.shortfallSuggestion.ft}ft</b> — least wastage for the remainder (${(prof.shortfallSuggestion.waste*100).toFixed(1)}%).`:''}
+        </div>`:''}
       </div>
       <table style="margin:0"><thead><tr><th>Bar #</th><th>Cut Pieces (mm × qty · window)</th><th class="center">Bar</th><th class="right">Wastage</th></tr></thead><tbody>
       ${prof.bars.map(b=>`<tr>
         <td style="font-family:monospace;font-weight:700;color:var(--accent);font-size:11px">${String(b.index).padStart(2,'0')}</td>
         <td class="muted" style="font-family:monospace;font-size:12px">${groupBarItems(b.items).map(x=>`${x.len}×${x.cnt} <span style="opacity:.7">(${esc(x.label)})</span>`).join(', ')}</td>
-        <td class="center">${prof.barFt}ft</td>
+        <td class="center">${b.barFt}ft</td>
         <td class="right" style="color:${b.wastePct<20?'var(--green)':b.wastePct<50?'var(--amber)':'var(--danger)'};font-weight:600">${b.wastePct.toFixed(1)}%</td>
       </tr>`).join('')}
+      ${shortCnt?`<tr style="background:#fff8e1"><td colspan="4" style="padding:8px 14px;font-size:12px"><b>Unassigned (${shortCnt} piece${shortCnt!=1?'s':''}):</b> <span class="muted" style="font-family:monospace">${groupBarItems(prof.shortfall).map(x=>`${x.len}×${x.cnt} <span style="opacity:.7">(${esc(x.label)})</span>`).join(', ')}</span> — not yet cut; needs more stock.</td></tr>`:''}
       </tbody></table></div>`;
   });
   html+=`</div></div>`;
