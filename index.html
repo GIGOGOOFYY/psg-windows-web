@@ -5552,15 +5552,39 @@ function calcCutPlan(q){
       gr.pieces.forEach(p=>{ for(let i=0;i<p.cnt;i++) pool[key].items.push({len:p.len,window:wi,label,winName,tag:(p.tags&&p.tags[i])||null}); });
     });
   });
+  // Manual stock-length override: q.barLenOverride[series|profile] = forced ft, set via setBarLenOverride
+  // (Production tab's per-profile dropdown). Absent/falsy = Auto (bestBar picks whichever stock length
+  // wastes least, as before). Only lengths that can actually fit this profile's longest cut piece are
+  // ever offered in that dropdown (see stockOpts below), so a stored override is always feasible here.
+  const overrides=q.barLenOverride||{};
   return Object.values(pool).map(grp=>{
+    const key=grp.series+'|'+grp.profile;
     const lenCounts={}; grp.items.forEach(it=>{ lenCounts[it.len]=(lenCounts[it.len]||0)+1; });
     const pieces=Object.entries(lenCounts).map(([len,cnt])=>({len:+len,cnt}));
-    const bb=bestBar(pieces,grp.series);
+    const maxLenMm=grp.items.length?Math.max(...grp.items.map(it=>it.len)):0;
+    const stockOpts=stockOptions(grp.series).filter(ft=>ft*FT_MM>=maxLenMm);
+    // A stored override can go stale if the window later grows a longer piece than it had when the
+    // length was chosen (the dropdown only ever offers feasible lengths, but old saved data might not
+    // be); guard here too so a stale override can't silently force pieces onto a bar too short for them.
+    const rawForced=overrides[key];
+    const forced=(rawForced&&rawForced*FT_MM>=maxLenMm)?rawForced:undefined;
+    const bb=bestBar(pieces,grp.series,forced);
     const bins=bb.barMm?packBarsAssign(grp.items,bb.barMm):[];
     const bars=bins.map((b,bi)=>{ const usedMm=b.items.reduce((s,it)=>s+it.len,0), wasteMm=bb.barMm-usedMm;
       return {index:bi+1,items:b.items,usedMm,wasteMm,wastePct:bb.barMm?wasteMm/bb.barMm*100:0}; });
-    return {series:grp.series,profile:grp.profile,sectionName:grp.sectionName,barFt:bb.ft,bars,totalBars:bars.length};
+    return {series:grp.series,profile:grp.profile,sectionName:grp.sectionName,barFt:bb.ft,bars,totalBars:bars.length,
+      ovKey:key,stockOpts,isManual:!!forced};
   }).sort((a,b)=>(a.series+a.profile).localeCompare(b.series+b.profile));
+}
+// Set/clear a manual stock-length override for one profile+series (ovKey from calcCutPlan's rows).
+// val==='auto' clears it (back to best-wastage auto pick); otherwise it's forced to that exact ft length
+// — but only ever called with a length calcCutPlan already confirmed fits the profile's longest piece
+// (the dropdown only lists feasible lengths), so no fit check is needed here.
+function setBarLenOverride(key,val){
+  const q=curr(); if(!q) return;
+  if(!q.barLenOverride) q.barLenOverride={};
+  if(val==='auto') delete q.barLenOverride[key]; else q.barLenOverride[key]=+val;
+  save(); cloudSaveQuote(q); renderProduction();
 }
 /* PROJECT-WIDE BOM: aluminium rows now come straight from calcCutPlan (see above) so the bar
    count/length/wastage shown here always matches the per-bar cut list exactly; this just merges in
@@ -5569,7 +5593,7 @@ function calcBOM(q){
   const aluRows=calcCutPlan(q).map(grp=>{
     const barMm=grp.barFt*FT_MM, totalBarMm=grp.totalBars*barMm;
     const usedMm=grp.bars.reduce((s,b)=>s+b.usedMm,0);
-    return {series:grp.series,profile:grp.profile,bars:grp.totalBars,barFt:grp.barFt,
+    return {series:grp.series,profile:grp.profile,bars:grp.totalBars,barFt:grp.barFt,isManual:grp.isManual,
       wastagePct:totalBarMm?(totalBarMm-usedMm)/totalBarMm*100:0,usedMm:Math.round(usedMm)};
   });
   const hw={};
@@ -5785,7 +5809,7 @@ function renderBOM(){
   <div class="card" style="margin-bottom:14px"><div class="hd"><b>Aluminium — Bill of Materials</b><span class="chip">${bom.totalBars} bars total · whole quotation</span></div>
    <div class="bd" style="padding:0;overflow:auto">${bom.aluRows.length?`<table><thead><tr><th>Profile</th><th>Series</th><th class="center">Bars</th><th class="center">Bar length</th><th class="right">Net rft</th><th class="right">Gross rft</th><th class="right">Wastage</th></tr></thead>
      <tbody>${bom.aluRows.map(r=>{ const netRft=(r.usedMm/304.8).toFixed(1), grossRft=(r.bars*r.barFt).toFixed(0); return `<tr><td><b>${esc(r.profile)}</b></td><td class="muted">${esc(r.series)}</td>
-       <td class="center"><b>${r.bars}</b></td><td class="center">${r.barFt}ft</td><td class="right muted">${netRft}</td><td class="right"><b>${grossRft}</b></td><td class="right">${r.wastagePct.toFixed(1)}%</td></tr>`; }).join('')}</tbody>
+       <td class="center"><b>${r.bars}</b></td><td class="center">${r.barFt}ft${r.isManual?' <span class="muted" style="font-size:10px" title="Manually overridden on the Production tab">(manual)</span>':''}</td><td class="right muted">${netRft}</td><td class="right"><b>${grossRft}</b></td><td class="right">${r.wastagePct.toFixed(1)}%</td></tr>`; }).join('')}</tbody>
      <tfoot><tr><td colspan="2" class="right"><b>Total bars</b></td><td class="center"><b>${bom.totalBars}</b></td><td colspan="3"></td></tr></tfoot></table>`
      :'<div class="empty">Add windows to generate the BOM.</div>'}</div></div>
   <div class="row">
@@ -6084,6 +6108,7 @@ function groupBarItems(items){
 function renderProduction(){
   const q=curr(), ws=q.windows||[];
   if(!ws.length){ document.getElementById('subview').innerHTML='<div class="empty">No windows.</div>'; return; }
+  const fin=q.status==='final'; // finalized quotations keep their cut list frozen — no manual overrides
   const cutPlan=calcCutPlan(q);
   const bom=calcBOM(q);
   const hwAgg={}; ws.forEach(w=>{ const wq=num(w.qty)||1; bomOf(w).forEach(b=>{ const k=b.item+'||'+b.unit; hwAgg[k]=(hwAgg[k]||0)+b.qty*wq; }); });
@@ -6099,6 +6124,10 @@ function renderProduction(){
         <span style="font-family:monospace;font-weight:700;font-size:13px;background:var(--accent);color:#fff;padding:1px 8px;border-radius:4px">${esc(prof.profile)}</span>
         <span class="muted" style="font-size:12px">${esc(prof.sectionName)}</span>
         <span class="muted" style="margin-left:auto;font-size:12px">${prof.totalBars} bar${prof.totalBars!=1?'s':''} of ${prof.barFt}ft · ${avgWaste.toFixed(1)}% avg wastage</span>
+        <select ${fin?'disabled':''} title="${fin?'Finalized — cut list is frozen':'Auto picks whichever stock length wastes least; override to force a specific length you have on hand'}" style="font-size:12px;padding:2px 6px" onchange="setBarLenOverride('${jsq(prof.ovKey)}',this.value)">
+          <option value="auto" ${prof.isManual?'':'selected'}>Auto (best)</option>
+          ${prof.stockOpts.map(ft=>`<option value="${ft}" ${prof.isManual&&prof.barFt===ft?'selected':''}>${ft}ft</option>`).join('')}
+        </select>
       </div>
       <table style="margin:0"><thead><tr><th>Bar #</th><th>Cut Pieces (mm × qty · window)</th><th class="center">Bar</th><th class="right">Wastage</th></tr></thead><tbody>
       ${prof.bars.map(b=>`<tr>
@@ -8383,7 +8412,7 @@ function winFromDB(r){ return r.data?{...r.data,id:r.id}:{id:r.id,name:r.name,co
 // holding whatever of {status, finalizedAt, rootId, revisionOf, revisionNo} that quote has set. Pure
 // quote-level metadata only — _frozen itself lives inside each window's own JSONB data column
 // (winToDB already spreads the whole window object there), so it survives cloud sync automatically.
-function quoteMeta(q){ const m={}; ['status','finalizedAt','rootId','revisionOf','revisionNo'].forEach(k=>{ if(q[k]!=null) m[k]=q[k]; }); return m; }
+function quoteMeta(q){ const m={}; ['status','finalizedAt','rootId','revisionOf','revisionNo','barLenOverride'].forEach(k=>{ if(q[k]!=null) m[k]=q[k]; }); return m; }
 async function cloudSaveQuote(q){ if(!SB)return;
   try{ await SB.from('psg_quotes').upsert({id:q.id,quote_no:q.quoteNo,customer:q.customer,ref:q.ref,sales:q.sales,quote_date:q.date,deliver:q.deliver});
     await SB.from('psg_windows').delete().eq('quote_id',q.id);
