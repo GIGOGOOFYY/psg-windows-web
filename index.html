@@ -8263,7 +8263,9 @@ function doPrint(id,mode){
     const bom=calcBOM(q);
     body+=`<div class="pw"><h3>Aluminium — ${bom.totalBars} bars total</h3>
       <table style="margin-bottom:14px"><thead><tr><th>Profile</th><th>Series</th><th style="text-align:center">Bars</th><th style="text-align:center">Bar length</th><th style="text-align:right">Net rft</th><th style="text-align:right">Gross rft</th><th style="text-align:right">Wastage</th></tr></thead>
-       <tbody>${bom.aluRows.map(r=>{ const netRft=(r.usedMm/304.8).toFixed(1),grossRft=(r.bars*r.barFt).toFixed(0); return `<tr><td><b>${esc(r.profile)}</b></td><td>${esc(r.series)}</td><td style="text-align:center">${r.bars}</td><td style="text-align:center">${r.barFt}ft</td><td style="text-align:right;color:#666">${netRft}</td><td style="text-align:right"><b>${grossRft}</b></td><td style="text-align:right">${r.wastagePct.toFixed(1)}%</td></tr>`; }).join('')||'<tr><td colspan=7 style="color:#999">No windows</td></tr>'}
+       <tbody>${bom.aluRows.map(r=>{ const netRft=r.usedMm==null?'—':(r.usedMm/304.8).toFixed(1),grossRft=(r.bars*r.barFt).toFixed(0);
+         const tag=r.isSuggested?' <span style="font-size:10px;color:#d98a00;font-weight:700">(need to buy)</span>':'';
+         return `<tr${r.isSuggested?' style="background:#fff8e1"':''}><td><b>${esc(r.profile)}</b></td><td>${esc(r.series)}</td><td style="text-align:center">${r.bars}</td><td style="text-align:center">${r.barFt}ft${tag}</td><td style="text-align:right;color:#666">${netRft}</td><td style="text-align:right"><b>${grossRft}</b></td><td style="text-align:right">${r.isSuggested?'—':r.wastagePct.toFixed(1)+'%'}</td></tr>`; }).join('')||'<tr><td colspan=7 style="color:#999">No windows</td></tr>'}
         <tr><td colspan=2 style="text-align:right"><b>Total bars</b></td><td style="text-align:center"><b>${bom.totalBars}</b></td><td colspan=3></td></tr></tbody></table></div>
      <div class="pw"><h3>Hardware & Accessories</h3>
       <table style="margin-bottom:14px"><thead><tr><th>Item</th><th style="text-align:right">Quantity</th></tr></thead>
@@ -8292,19 +8294,25 @@ function doPrint(id,mode){
     // Per-profile cut blocks — one row per physical bar, pieces pooled across every window
     body+=`<h3 style="border-bottom:2px solid ${pAcc()};padding-bottom:4px;margin-bottom:10px">Aluminium Cut List — ${totalBars} bars total</h3>`;
     cutPlan.forEach(prof=>{
+      // Breakdown of actual bars by length (e.g. "10×14ft + 5×16ft + 1×18ft") — same as the Production
+      // tab; Auto mode always settles on one length so this collapses to "X bars of Yft" there.
+      const byFt={}; prof.bars.forEach(b=>{ byFt[b.barFt]=(byFt[b.barFt]||0)+1; });
+      const breakdown=Object.keys(byFt).sort((a,b)=>+a-+b).map(ft=>`${byFt[ft]}×${ft}ft`).join(' + ');
+      const shortCnt=prof.shortfall.length;
       body+=`<div style="margin-bottom:10px;border:1px solid #ddd;border-radius:4px;overflow:hidden;page-break-inside:avoid">
         <div style="background:${pAcc()};color:#fff;padding:5px 10px;display:flex;gap:12px;align-items:center">
           <span style="font-family:monospace;font-weight:700;font-size:13px;background:#fff;color:${pAcc()};padding:0 6px;border-radius:3px">${esc(prof.profile)}</span>
           <span style="font-size:12px">${esc(prof.sectionName)}</span>
-          <span style="margin-left:auto;font-size:11px;opacity:.85">${prof.totalBars} bar${prof.totalBars!=1?'s':''} of ${prof.barFt}ft</span>
+          <span style="margin-left:auto;font-size:11px;opacity:.85">${prof.totalBars} bar${prof.totalBars!=1?'s':''}${prof.isManual?` (${breakdown||'—'})`:` of ${prof.bars[0]?prof.bars[0].barFt:0}ft`}</span>
         </div>
         <table style="margin:0"><thead><tr><th style="width:36px">Bar #</th><th>Cut Pieces (mm × qty · window)</th><th style="text-align:center">Bar</th><th style="text-align:right">Wastage</th></tr></thead><tbody>
         ${prof.bars.map(b=>`<tr>
           <td style="font-family:monospace;font-weight:700;color:${pAcc()};font-size:11px">${String(b.index).padStart(2,'0')}</td>
           <td style="font-family:monospace;font-size:12px">${groupBarItems(b.items).map(x=>`${x.len}×${x.cnt} (${esc(x.label)})`).join(', ')}</td>
-          <td style="text-align:center">${prof.barFt}ft</td>
+          <td style="text-align:center">${b.barFt}ft</td>
           <td style="text-align:right;font-weight:600;color:${b.wastePct<20?'#0f9d6b':b.wastePct<50?'#d98a00':'#e5484d'}">${b.wastePct.toFixed(1)}%</td>
         </tr>`).join('')}
+        ${shortCnt?`<tr><td colspan="4" style="padding:6px 10px;font-size:11px;background:#fff8e1"><b>Unassigned (${shortCnt} piece${shortCnt!=1?'s':''}):</b> ${groupBarItems(prof.shortfall).map(x=>`${x.len}×${x.cnt} (${esc(x.label)})`).join(', ')} — not yet cut; needs more stock${prof.shortfallSuggestion&&prof.shortfallSuggestion.bars?` (suggest ${prof.shortfallSuggestion.bars} more bar${prof.shortfallSuggestion.bars!=1?'s':''} of ${prof.shortfallSuggestion.ft}ft)`:''}.</td></tr>`:''}
         </tbody></table></div>`;
     });
 
