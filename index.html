@@ -5275,7 +5275,11 @@ function calcCornerWindow(w){
     const wc=calcWindow({...wingWithShared(w,wing),qty:1,profit:0,alDiscount:0,_frozen:null});
     aluminium+=wc.aluminium; hardware+=wc.hardware;
     const tag=`Wing ${wi+1} (${wing.wtype||'casement'})`;
-    wc.sec.forEach(s=>sec.push({...s,label:`${tag} — ${s.label}`}));
+    // wingId: the part-override dropdown in breakdownHTML needs to know which WING's own .picks a
+    // section belongs to (picks are stored per-wing, never on the corner object) — without this every
+    // section's dropdown would write its pick to the corner id instead, which pricing never reads, so
+    // a selection would appear to do nothing.
+    wc.sec.forEach(s=>sec.push({...s,label:`${tag} — ${s.label}`,wingId:wing.id}));
     wc.hw.forEach(h=>hw.push({...h,label:`${tag} — ${h.label}`}));
   });
   const joints=Math.max(0,wings.length-1);
@@ -5292,7 +5296,7 @@ function calcCornerWindow(w){
     const options=partsFor(series,'Corner Mullion',a.width,'Single',0,null).map(p=>p.part);
     const part=pickPart(series,'Corner Mullion',a.width,(a.picks||{})['Corner Mullion'],'Single',0,null);
     const rate=partRate(part,a.finish||'Natural');
-    sec.push({label:`Corner Mullion (Joint ${i+1})`,section:'Corner Mullion',options,part:part?part.part:'—',width:part?part.width:'',length:+lenFt.toFixed(2),unit:'rft',rate,amount:lenFt*rate});
+    sec.push({label:`Corner Mullion (Joint ${i+1})`,section:'Corner Mullion',options,part:part?part.part:'—',width:part?part.width:'',length:+lenFt.toFixed(2),unit:'rft',rate,amount:lenFt*rate,wingId:a.id});
     aluminium+=lenFt*rate;
   }
   const alDiscPct=num(w.alDiscount)||0, alDiscAmt=aluminium*(alDiscPct/100), aluminiumAfterDisc=aluminium-alDiscAmt;
@@ -6398,7 +6402,12 @@ function breakdownHTML(r,wid){
   const profileCell=s=>{
     const isBid=s.section.startsWith('Bidding');
     const rangedAuto=isBid&&(s.options||[]).length===1&&s.part!=='—';
-    if((s.options||[]).length>1 && wid) return `<select onchange="pickPartFor('${wid}','${jsq(s.section)}',this.value)" style="max-width:150px;padding:2px 6px;font-size:12px;display:inline-block;width:auto">${s.options.map(o=>`<option ${o===s.part?'selected':''}>${esc(o)}</option>`).join('')}</select>`;
+    // s.wingId (set by calcCornerWindow) routes the pick to the specific WING's own .picks — a
+    // Corner/Bay window's combined breakdown lists every wing's sections together, but picks are
+    // stored per-wing (never on the corner object), so without this every row would write to the
+    // corner id instead, which pricing never reads — making a selection look like it does nothing.
+    const pickTarget=s.wingId||wid;
+    if((s.options||[]).length>1 && pickTarget) return `<select onchange="pickPartFor('${pickTarget}','${jsq(s.section)}',this.value)" style="max-width:150px;padding:2px 6px;font-size:12px;display:inline-block;width:auto">${s.options.map(o=>`<option ${o===s.part?'selected':''}>${esc(o)}</option>`).join('')}</select>`;
     return esc(s.part);
   };
   return `<div class="row" style="margin-top:6px">
@@ -6420,8 +6429,17 @@ function pickPartFor(id,section,partName){
   const q=curr(), w=findWinObj(id);
   w.picks=w.picks||{}; w.picks[section]=partName; save(); cloudSaveQuote(q);
   const r=calcWindow(w), wr=document.getElementById('wr_'+id);
-  const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`;
-  const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id);
+  if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; }
+  // If this is a WING inside a corner/bay window, its own card has no breakdown panel of its own — the
+  // combined Aluminium/Hardware breakdown lives on the corner's own card — so refresh THAT instead.
+  const parent=(q.windows||[]).find(pw=>pw.wtype==='corner'&&(pw.wings||[]).some(wg=>wg.id===id));
+  if(parent){
+    const pr=calcWindow(parent), pwr=document.getElementById('wr_'+parent.id);
+    if(pwr){
+      const phdr=pwr.querySelector('.wh .right'); if(phdr) phdr.innerHTML=`<div style="font-weight:800">${money(pr.lineTotal)}</div><div class="muted" style="font-size:11px">${money(pr.perSqft)}/sqft</div>`;
+      const bd=pwr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(pr,parent.id);
+    }
+  } else if(wr){ const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); }
 }
 function addWindow(code){
   const q=curr(), cat=code?DB.rates.catalogue.find(c=>c.code===code):null;
@@ -6581,7 +6599,13 @@ function upd(id,el){
   if(k==='lockType'||k==='handleBrand'){ if(!modelsFor(w.handleBrand,w.lockType,w.wtype).includes(w.handle)) w.handle=''; }
   if(k==='glazing'){ w.glassThk=''; w.glassOuter='Clear'; w.glassInner='Clear'; w.glassOuterThk=''; w.glassInnerThk=''; if(!w.spacer)w.spacer=(DB.rates.spacers[0]||{}).size||''; if(!isCornerParent) w.picks={}; }
   save(); cloudSaveQuote(q);
-  const structural=['category','thermal','series','lockType','handleBrand','wtype','glazing','spacer','glassOuterThk','glassInnerThk','dimUnit','netting','netHandleMode','netHandleBrand','nShutters','swOverrideMM'].includes(k);
+  // swOverrideMM/nShutters are deliberately NOT structural: they don't add/remove any field from the
+  // form (only change the auto-computed preview text/value of the disabled Shutter H/W fields), so a
+  // full innerHTML replacement on every keystroke would destroy and recreate the very input being
+  // typed into — kicking focus out after each character. Non-structural still recomputes price/
+  // breakdown; the disabled auto-preview fields just go stale until the next structural re-render
+  // (switching series, etc.) — a minor cosmetic trade-off, worth it to keep these fields typable.
+  const structural=['category','thermal','series','lockType','handleBrand','wtype','glazing','spacer','glassOuterThk','glassInnerThk','dimUnit','netting','netHandleMode','netHandleBrand'].includes(k);
   const r=calcWindow(w), wr=document.getElementById('wr_'+id);
   // If this is a WING inside a corner/bay window, locate its parent so both the wing's OWN price (its
   // header reads straight off calcWindow(wing), which already merges the parent's shared fields in via
