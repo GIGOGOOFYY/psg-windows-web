@@ -4331,15 +4331,13 @@ function migrateBuiltinSystemMetaCleanup(rates){
   if(rates.systemMeta['DG_SLIDING']) delete rates.systemMeta['DG_SLIDING'];
 }
 function seriesFor(wtype,thermal){
-  // Curtain Wall isn't tied to a thermal-scoped built-in list the way casement/sliding/etc. are — it's
-  // its own structural system, so every configured series/system (built-in + custom, either thermal
-  // value) is offered; admin usually adds a dedicated system (e.g. a custom "CURTAIN_WALL" system via
-  // Rates → Systems → + New System) and tags its CW Mullion/CW Transom/bracket parts there.
-  if(wtype==='curtainwall'){
-    const set=new Set(SEED_SERIES_SET);
-    Object.keys(DB.rates.systems||{}).forEach(name=>set.add(name));
-    return [...set];
-  }
+  // Curtain Wall isn't tied to a thermal-scoped built-in list the way casement/sliding/etc. are — but
+  // it's also no longer open to every built-in series, since an ordinary system's Sections Used no
+  // longer offers CW Mullion/CW Transom checkboxes at all (they're scoped to systems tagged Curtain
+  // Wall — see renderSysTable). So only Curtain-Wall-tagged systems (via Rates → Systems → + New
+  // System → "Is this a Curtain Wall system?") can actually be configured for curtain wall, and only
+  // those are offered here — same scoping as cwHWSeriesList() uses for the Hardware table.
+  if(wtype==='curtainwall') return cwHWSeriesList();
   // combo types use their primary type's series list
   const base=wtype==='casement+fixed'?'casement':wtype==='awning+fixed'?'awning':wtype==='sliding+fixed'?'sliding':wtype;
   const t=IL.thermal[base]||IL.thermal.casement;
