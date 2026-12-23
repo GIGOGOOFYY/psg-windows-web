@@ -4230,23 +4230,7 @@ function load(){ let s=null; try{s=JSON.parse(localStorage.getItem(LS_KEY));}cat
   if(!s.rates.slidingHardware) s.rates.slidingHardware={};
   if(!s.rates.fixedHardware) s.rates.fixedHardware={};
   if(!s.rates.curtainWallHardware) s.rates.curtainWallHardware={};
-  /* ---- migrate Curtain Wall Hardware from the old fixed 5-row flat-rate shape ({label:rate}) to the
-     new fully-editable array shape ([{name,qty,unit,rate}]) — default formulas reproduce the exact
-     old hardcoded quantities 1:1, so a series that already had rates typed in prices identically. ---- */
-  (function(){
-    const CW_HW_LEGACY_DEFAULTS=[
-      ['Bracket A','corner_count'],['Bracket B','straight_mullion_count*2'],
-      ['Cleat C','transom_seg_count*2'],['Splice D1','splice_count'],['Slab Anchor D2','slab_count'],
-    ];
-    Object.keys(s.rates.curtainWallHardware).forEach(sys=>{
-      const v=s.rates.curtainWallHardware[sys];
-      if(v && !Array.isArray(v)){
-        s.rates.curtainWallHardware[sys]=CW_HW_LEGACY_DEFAULTS
-          .filter(([label])=>v[label]!==undefined)
-          .map(([label,qty])=>({name:label,qty,unit:'pc',rate:num(v[label])||0}));
-      }
-    });
-  })();
+  migrateCurtainWallHardware(s.rates);
   /* ---- migrate old hinge winType: 'casement' used to mean both casement & awning ---- */
   if(s.rates.hingeMeta){ Object.keys(s.rates.hingeMeta).forEach(k=>{ if((s.rates.hingeMeta[k].winType||'')==='casement' && !s.rates.hingeMeta[k]._wt_migrated){ s.rates.hingeMeta[k].winType='both'; s.rates.hingeMeta[k]._wt_migrated=true; } }); }
   /* migrate: ensure all users have perms object */
@@ -4312,7 +4296,7 @@ function findUser(u){ return (DB.users||[]).find(x=>x.username.toLowerCase()===S
 function deviceApproved(user){ if((DB.security.deviceMode||'off')==='off') return true;
   const id=deviceId(); return (DB.devices||[]).some(d=>d.id===id && (!d.user||d.user===user.username)); }
 function can(view){ return ME && (ME.role==='admin' || (ME.views||[]).includes(view)); }
-function resetRates(){ DB.rates=structuredClone(SEED); migrateHandleMeta(DB.rates); migrateModernaWidth(DB.rates); migrateSlidingWheelsQty(DB.rates); migrateDgSlidingTrack(DB.rates); migrateDgSlidingRename(DB.rates); migrateBuiltinSystemMetaCleanup(DB.rates); save(); toast('Rates reset to workbook defaults'); }
+function resetRates(){ DB.rates=structuredClone(SEED); migrateHandleMeta(DB.rates); migrateModernaWidth(DB.rates); migrateSlidingWheelsQty(DB.rates); migrateDgSlidingTrack(DB.rates); migrateDgSlidingRename(DB.rates); migrateBuiltinSystemMetaCleanup(DB.rates); migrateCurtainWallHardware(DB.rates); save(); toast('Rates reset to workbook defaults'); }
 
 /* ============================ INTERLOCK HELPERS ============================ */
 function typeFor(cat){ return IL.categoryType[cat]||'casement'; }
@@ -4409,6 +4393,28 @@ function migrateModernaWidth(rates){
   rates.systems.MODERNA.forEach(p=>{
     if(Array.isArray(p.widths) && p.widths.includes('101mm')) p.widths=p.widths.filter(w=>w!=='101mm');
     if(p.width==='101mm') p.width='100mm';
+  });
+}
+// Migrate Curtain Wall Hardware from the old fixed 5-row flat-rate shape ({label:rate}) to the new
+// fully-editable array shape ([{name,qty,unit,rate}]) — default formulas reproduce the exact old
+// hardcoded quantities 1:1, so a series that already had rates typed in prices identically. Must run
+// on EVERY path that can (re)populate DB.rates.curtainWallHardware from storage — not just load()'s
+// own localStorage read — otherwise a cloud-synced session can leave this in the old flat-object shape,
+// which calcCurtainWallWindow's cwHwList.forEach(...) then throws on (object has no .forEach), crashing
+// any render that totals a stored curtain-wall quote (Dashboard, Quotations list, etc).
+function migrateCurtainWallHardware(rates){
+  if(!rates||!rates.curtainWallHardware) return;
+  const CW_HW_LEGACY_DEFAULTS=[
+    ['Bracket A','corner_count'],['Bracket B','straight_mullion_count*2'],
+    ['Cleat C','transom_seg_count*2'],['Splice D1','splice_count'],['Slab Anchor D2','slab_count'],
+  ];
+  Object.keys(rates.curtainWallHardware).forEach(sys=>{
+    const v=rates.curtainWallHardware[sys];
+    if(v && !Array.isArray(v)){
+      rates.curtainWallHardware[sys]=CW_HW_LEGACY_DEFAULTS
+        .filter(([label])=>v[label]!==undefined)
+        .map(([label,qty])=>({name:label,qty,unit:'pc',rate:num(v[label])||0}));
+    }
   });
 }
 // One-time cleanup: "Sliding Wheels" on ECONOMY_SLIDING/BOX_SLIDING/DG_SLIDING was saved as a flat
@@ -5521,7 +5527,12 @@ function calcCurtainWallWindow(w){
     }
     return matchedAny?total:(num(s)||0);
   };
-  const cwHwList=(DB.rates.curtainWallHardware||{})[series]||[];
+  // Defensive: if this series' hardware list is somehow still in the pre-migration flat-object shape
+  // (e.g. a storage path that skipped migrateCurtainWallHardware), treat it as empty rather than
+  // throwing on .forEach — same silent-zero-until-configured behaviour as an unconfigured section,
+  // instead of taking down whatever screen is totaling this quote.
+  const cwHwRaw=(DB.rates.curtainWallHardware||{})[series];
+  const cwHwList=Array.isArray(cwHwRaw)?cwHwRaw:[];
   const priorByName={};
   cwHwList.forEach(it=>{
     const q=evalCwHwQty(it.qty??1,priorByName);
@@ -8279,7 +8290,7 @@ function renderCwHWTable(){
   const el=document.getElementById('cwHWTable'); if(!el) return;
   if(!sys){ el.innerHTML=`<div class="muted" style="font-size:12px;padding:6px 0">No Curtain Wall system yet — use "+ New System" above and answer Yes to "Is this a Curtain Wall system?" to create one.</div>`; return; }
   if(!DB.rates.curtainWallHardware) DB.rates.curtainWallHardware={};
-  if(!DB.rates.curtainWallHardware[sys]) DB.rates.curtainWallHardware[sys]=[];
+  if(!Array.isArray(DB.rates.curtainWallHardware[sys])) DB.rates.curtainWallHardware[sys]=[];
   const items=DB.rates.curtainWallHardware[sys];
   el.innerHTML=`<table style="min-width:620px"><thead><tr><th>Name</th><th>Qty / Formula</th><th>Unit</th><th class="right">Rate (Rs)</th><th></th></tr></thead><tbody>
     ${items.map((it,i)=>`<tr>
@@ -8300,7 +8311,7 @@ function addCwHWItem(){
   const sys=val('cwHWSel')||cwHWSeriesList()[0];
   if(!sys) return;
   if(!DB.rates.curtainWallHardware) DB.rates.curtainWallHardware={};
-  if(!DB.rates.curtainWallHardware[sys]) DB.rates.curtainWallHardware[sys]=[];
+  if(!Array.isArray(DB.rates.curtainWallHardware[sys])) DB.rates.curtainWallHardware[sys]=[];
   DB.rates.curtainWallHardware[sys].push({name:'New Item',qty:1,unit:'pc',rate:0});
   save(); renderCwHWTable();
 }
@@ -9848,7 +9859,7 @@ async function cloudPullRates(){
       // support both new format {ts,data} and old format (plain rates object)
       const rates=parsed.data||parsed;
       const ts=parsed.ts||0;
-      DB.rates=rates; migrateHandleMeta(DB.rates); migrateModernaWidth(DB.rates); migrateSlidingWheelsQty(DB.rates); migrateDgSlidingTrack(DB.rates); migrateDgSlidingRename(DB.rates); migrateBuiltinSystemMetaCleanup(DB.rates); _ratesCloudTs=ts; save();
+      DB.rates=rates; migrateHandleMeta(DB.rates); migrateModernaWidth(DB.rates); migrateSlidingWheelsQty(DB.rates); migrateDgSlidingTrack(DB.rates); migrateDgSlidingRename(DB.rates); migrateBuiltinSystemMetaCleanup(DB.rates); migrateCurtainWallHardware(DB.rates); _ratesCloudTs=ts; save();
       refreshLiveViewsAfterRatesChange();
     }
   }catch(e){console.warn('cloudPullRates',e);}
@@ -9960,7 +9971,7 @@ async function _checkRatesSync(){
       const parsed=JSON.parse(data.value);
       const ts=parsed.ts||0;
       if(ts>_ratesCloudTs){ // someone else pushed newer rates
-        DB.rates=parsed.data||parsed; migrateHandleMeta(DB.rates); migrateModernaWidth(DB.rates); migrateSlidingWheelsQty(DB.rates); migrateDgSlidingTrack(DB.rates); migrateDgSlidingRename(DB.rates); migrateBuiltinSystemMetaCleanup(DB.rates); _ratesCloudTs=ts; save();
+        DB.rates=parsed.data||parsed; migrateHandleMeta(DB.rates); migrateModernaWidth(DB.rates); migrateSlidingWheelsQty(DB.rates); migrateDgSlidingTrack(DB.rates); migrateDgSlidingRename(DB.rates); migrateBuiltinSystemMetaCleanup(DB.rates); migrateCurtainWallHardware(DB.rates); _ratesCloudTs=ts; save();
         toast('⟳ Rates updated from cloud');
         refreshLiveViewsAfterRatesChange();
       }
