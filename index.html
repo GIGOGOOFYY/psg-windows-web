@@ -6433,7 +6433,10 @@ function winRowHTMLCorner(w,i){
 }
 function winRowHTMLCurtainWall(w,i){
   const r=calcWindow(w);
-  const img=`<div style="width:44px;height:44px;background:var(--panel2);border-radius:8px;display:flex;align-items:center;justify-content:center">⟦⟧</div>`;
+  // Real mini elevation (actual column/row proportions from the module grid), same geometry engine
+  // used by the Design Summary print view — not a generic placeholder icon, since there's no
+  // catalogue photo for a bespoke curtain wall.
+  const img=`<div style="width:44px;height:44px;background:var(--panel2);border-radius:8px;display:flex;align-items:center;justify-content:center;overflow:hidden">${elevationSVG(dsGeometry(w),44,44)}</div>`;
   return `<div class="winrow ${w._open?'open':''}" id="wr_${w.id}">
     <div class="wh" onclick="toggleWin('${w.id}')">${img}
       <div style="flex:1"><b>${String(i+1).padStart(2,'0')} · ${esc(w.name||'Curtain Wall window')}</b>
@@ -8698,6 +8701,15 @@ function dsGeometry(w){
     const base=Math.floor(wMm/nC), rem=wMm-base*nC;
     colsMm=Array.from({length:nC},(_,i)=>base+(i<rem?1:0));
     nShOpen=0;
+  } else if(wtype==='curtainwall'){
+    // Real per-column widths and per-row heights from the module grid the user actually entered —
+    // never an even split like the generic Fixed-window path above, since the whole point of Curtain
+    // Wall is an uneven grid (e.g. 790/790/810/810/810mm columns). No catalogue/divider metadata
+    // applies here (there's no catalogue code — w.code is always ''), so this bypasses all of that.
+    colsMm=cwCols(w);
+    rowsMm=cwRows(w);
+    rowsTotalMm=rowsMm.reduce((a,b)=>a+b,0)||hMm;
+    nShOpen=0; // every panel is Fixed glass — nothing openable to draw
   } else {
     const ov=cat&&cat.layoutOverride;
     // Manual override (Catalogue → Edit Window Type → Elevation Layout Override) always wins when
@@ -8867,7 +8879,7 @@ function dsGeometry(w){
   // (w.handleQty, populated from the catalogue code's own handleQty when the item was added) — e.g.
   // a 2-track slider is typically 1 handle, a 3-track 2 handles, and so on, already encoded per
   // code. The Design Summary drawing should show exactly that many handles, not one per panel.
-  const handleQty=(w.handleQty===0||w.handleQty==='0')?0:(num(w.handleQty)||(cat&&cat.handleQty!=null?num(cat.handleQty):1));
+  const handleQty=wtype==='curtainwall'?0:((w.handleQty===0||w.handleQty==='0')?0:(num(w.handleQty)||(cat&&cat.handleQty!=null?num(cat.handleQty):1)));
   return {wMm,hMm,colsMm,rowsMm,colsTotalMm,rowsTotalMm,nCols,nRows,wtype,openableGrid,isSlidingLike,columns,rows,grid,outsideView,openingData,handleQty};
 }
 // Which sliding-column indices (0-based, left to right) get a handle glyph when only `handleQty`
@@ -9114,8 +9126,15 @@ function doPrint(id,mode){
   let body='';
   if(mode==='quote'){
     let rows='',grand=0,n=0,totalArea=0;
-    (q.windows||[]).forEach(w=>{const r=calcWindow(w);grand+=r.lineTotal;totalArea+=r.area*r.qty;n++;const c=DB.rates.catalogue.find(x=>x.code===w.code)||DB.rates.catalogue.find(x=>x.code===w.series);
-      rows+=`<tr><td>${String(n).padStart(4,'0')}</td><td>${catImg(c.code,c)?`<img src="${catImg(c.code,c)}" style="width:44px;height:44px;object-fit:contain">`:''}</td>
+    (q.windows||[]).forEach(w=>{const r=calcWindow(w);grand+=r.lineTotal;totalArea+=r.area*r.qty;n++;
+      // A curtain wall (or any other bespoke, code-less) window has no catalogue entry — both finds
+      // below come back undefined, so this always falls back to {} rather than crashing on c.code
+      // (which used to throw and break the WHOLE print preview, not just this one row).
+      const c=DB.rates.catalogue.find(x=>x.code===w.code)||DB.rates.catalogue.find(x=>x.code===w.series)||{};
+      const photo=catImg(c.code,c);
+      const imgCell=photo?`<img src="${photo}" style="width:44px;height:44px;object-fit:contain">`
+        :((w.wtype||'casement')==='curtainwall'?elevationSVG(dsGeometry(w),44,44):'');
+      rows+=`<tr><td>${String(n).padStart(4,'0')}</td><td>${imgCell}</td>
         <td><b>${esc(w.name||w.code||'Window')}</b><br><span style="color:#555;font-size:11px">${esc(w.series||'')} · ${esc(w.finish||'')} · ${dimStr(w)}</span></td>
         <td style="text-align:center">${r.qty}</td><td style="text-align:right">${money(r.perSqft)}</td><td style="text-align:right">${money(r.lineTotal)}</td></tr>`;});
     const avgPerSqft=totalArea>0?grand/totalArea:0;
