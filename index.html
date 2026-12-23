@@ -4605,7 +4605,18 @@ function designSections(w,series){ const {des,g}=resolveG(w,series);
     bidding,netting:evalExpr(des.netting,g,series),shutter:evalExpr(des.shutter,g,series)}; }
 function dimsOf(w){ const {g}=resolveG(w,w.series); const OH=num(g[4]),OW=num(g[5]);
   const _wt=w.wtype||'casement';
-  if(_wt==='sliding'||_wt==='sliding+fixed'){ const nSh=Math.max(1,num(w.nShutters)||2); return {g,OH,OW,SH:OH,SW:OW/nSh}; }
+  if(_wt==='sliding'||_wt==='sliding+fixed'){
+    const nSh=Math.max(1,num(w.nShutters)||2);
+    // swOverrideMM: explicit shutter/sash width (mm), independent of OW/nSh — for a sliding shutter
+    // that travels (parks) behind an adjacent fixed panel wider than its own glass (e.g. a 1220mm
+    // sash that slides the full 2590mm width of the fixed pane beside it). OW stays the window's
+    // real total frame width (used for Outer/Bidding rail + track length, already correct as-is);
+    // only the sash's own size (SW, used for Shutter Section/Interlock/glass) is overridden. Blank/0
+    // (the default for every existing window) = zero behavior change, falls through to OW/nSh as before.
+    const _ov=num(w.swOverrideMM);
+    const SW=(_ov>0)?(_ov/FT_MM):(OW/nSh);
+    return {g,OH,OW,SH:OH,SW};
+  }
   return {g,OH,OW,SH:num(g[6])||OH,SW:num(g[7])||OW}; }
 /* linear-coefficient decomposition of a section formula → cut pieces [{len(ft),cnt}] */
 function sectionPieces(expr,g,series){ if(!expr) return []; const base=evalExpr(expr,g,series), out=[];
@@ -4794,7 +4805,10 @@ function calcWindow(w){
   const OH=num(g[4]), OW=num(g[5]);
   const _nShCalc=Math.max(1,num(w.nShutters)||2);
   const SH=(isSlidingLike)?OH:(num(g[6])||OH);
-  const SW=(isSlidingLike)?OW/_nShCalc:(num(g[7])||OW);
+  // swOverrideMM — see dimsOf() for the full explanation: an explicit sash width (mm) for a sliding
+  // shutter that travels behind an adjacent fixed panel, independent of the uniform OW/nShutters split.
+  const _swOv=num(w.swOverrideMM);
+  const SW=(isSlidingLike)?((_swOv>0)?(_swOv/FT_MM):(OW/_nShCalc)):(num(g[7])||OW);
   const area=OH*OW, per_open=2*(OH+OW), per_shut=2*(SH+SW);
   const sec=[]; let dsSec={outer:0,divider:0,bidding:0,netting:0,shutter:0};
   const picks=w.picks||{};
@@ -5231,6 +5245,7 @@ function calcCornerWindow(w){
   const joints=Math.max(0,wings.length-1);
   for(let i=0;i<joints;i++){
     const a=wings[i],b=wings[i+1],series=a.series;
+    if((w.jointButt||[])[i]) continue; // glass butt joint — silicone only, no aluminium mullion
     if(!series||!hasSection(series,'Corner Mullion',null)) continue;
     const lenFt=Math.max(dimsOf(a).OH,dimsOf(b).OH);
     if(lenFt<=0) continue;
@@ -5304,6 +5319,7 @@ function prodGroupsCorner(w){
   const joints=Math.max(0,wings.length-1);
   for(let i=0;i<joints;i++){
     const a=wings[i],b=wings[i+1],series=a.series;
+    if((w.jointButt||[])[i]) continue; // glass butt joint — silicone only, no aluminium mullion
     if(!series||!hasSection(series,'Corner Mullion',null)) continue;
     const lenFt=Math.max(dimsOf(a).OH,dimsOf(b).OH);
     if(lenFt<=0) continue;
@@ -6082,7 +6098,8 @@ function winRowHTMLCorner(w,i){
       </div>
       <div style="margin-top:10px">
       ${wings.map((wg,wi)=>`
-        ${wi>0?`<div class="row" style="align-items:center;gap:8px;margin:8px 0 8px 14px"><span class="muted" style="font-size:12px">Joint ${wi} angle</span><input type="number" step="1" min="1" max="179" value="${(w.jointAngles||[])[wi-1]??90}" style="width:70px" ${fin?'disabled':''} onchange="setJointAngle('${w.id}',${wi-1},this.value)"><span class="muted" style="font-size:12px">° (90 = square corner)</span></div>`:''}
+        ${wi>0?`<div class="row" style="align-items:center;gap:8px;margin:8px 0 8px 14px;flex-wrap:wrap"><span class="muted" style="font-size:12px">Joint ${wi} angle</span><input type="number" step="1" min="1" max="179" value="${(w.jointAngles||[])[wi-1]??90}" style="width:70px" ${fin?'disabled':''} onchange="setJointAngle('${w.id}',${wi-1},this.value)"><span class="muted" style="font-size:12px">° (90 = square corner, 180 = straight run)</span>
+          <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:4px;margin-left:10px"><input type="checkbox" ${(w.jointButt||[])[wi-1]?'checked':''} ${fin?'disabled':''} onchange="setJointButt('${w.id}',${wi-1},this.checked)">Glass butt joint (no frame)</label></div>`:''}
         ${wingRowHTML(w.id,wg,wi)}`).join('')}
       </div>
       ${fin?'':`<div class="row no-print" style="margin:10px 0 4px 14px"><button class="sm" onclick="addWingTo('${w.id}')">+ Add wing</button></div>`}
@@ -6146,11 +6163,15 @@ function winFormHTML(w,r){
        if(wtype==='fixed' && (i.n===6||i.n===7)) return '';
        // For sliding windows, auto-compute SH(g6) and SW(g7) — hide manual entry
        if(isSlide && i.n===6){ const ohFt=num((w.dim||{})[4]??design.inputs.find(x=>x.n===4)?.def)||0; return `<div class="field"><label>Shutter Height (${dimUnitLabel}) <span class="muted" style="text-transform:none">· auto = Opening Height</span></label><input value="${fmtLenFromFt(ohFt,dimUnit)}" disabled></div>`; }
-       if(isSlide && i.n===7){ const owFt=num((w.dim||{})[5]??design.inputs.find(x=>x.n===5)?.def)||0; const nsh=Math.max(1,num(w.nShutters)||2); return `<div class="field"><label>Shutter Width (${dimUnitLabel}) <span class="muted" style="text-transform:none">· auto = OW ÷ ${nsh} shutters</span></label><input value="${fmtLenFromFt(owFt/nsh,dimUnit)}" disabled></div>`; }
+       if(isSlide && i.n===7){ const owFt=num((w.dim||{})[5]??design.inputs.find(x=>x.n===5)?.def)||0; const nsh=Math.max(1,num(w.nShutters)||2); const _ovMm=num(w.swOverrideMM); return `<div class="field"><label>Shutter Width (${dimUnitLabel}) <span class="muted" style="text-transform:none">· ${_ovMm>0?'override':'auto = OW ÷ '+nsh+' shutters'}</span></label><input value="${_ovMm>0?fmtLenFromFt(_ovMm/304.8,dimUnit):fmtLenFromFt(owFt/nsh,dimUnit)}" disabled></div>`; }
        const valFt=(w.dim||{})[i.n]??i.def;
        return dimFieldHTML(i.n,i.label,valFt,dimUnit,dimBind);
      }).join('')}
    </div>
+   ${isSlide?`<div class="f4" style="margin-top:-4px">
+     <div class="field"><label>Shutter width override (${dimUnitLabel})</label><input data-k="swOverrideMM" type="number" min="0" value="${w.swOverrideMM||''}" ${bind} placeholder="blank = auto"></div>
+     <div class="muted f-col" style="align-self:center;font-size:12px;grid-column:span 3">Only set this when the sliding shutter's own glass is narrower than its track — e.g. it parks behind a wider adjacent fixed panel. Enter the shutter's real sash width in mm here; Opening Width above stays the full combined frame width (shutter + the fixed panel it travels behind).</div>
+   </div>`:''}
    ${dividerInfo?`<div class="f4" style="margin-top:-4px">${dividerInfo}</div>`:''}
    ${isFixed?`<div class="f4" style="margin-top:4px">
      <div class="field"><label>Mullions (vertical dividers)</label><input data-k="fCols" type="number" step="1" min="0" value="${w.fCols||0}" ${bind}></div>
@@ -6254,8 +6275,11 @@ function addWindow(code){
     // wing on the quote, exactly as for any other catalogue item's fields.
     const wingTypes=(cat.cornerWings&&cat.cornerWings.length)?cat.cornerWings:['fixed','casement'];
     const angles=(cat.cornerAngles&&cat.cornerAngles.length===wingTypes.length-1)?cat.cornerAngles.slice():wingTypes.slice(1).map(()=>90);
+    const butt=(cat.cornerButt&&cat.cornerButt.length===wingTypes.length-1)?cat.cornerButt.slice():wingTypes.slice(1).map(()=>false);
+    const swOverrides=(cat.cornerSwOverrides&&cat.cornerSwOverrides.length===wingTypes.length)?cat.cornerSwOverrides:wingTypes.map(()=>0);
+    const wings=wingTypes.map((t,i)=>{ const wg=newWing(t); if(swOverrides[i]>0) wg.swOverrideMM=swOverrides[i]; return wg; });
     const w={id:uid(),code,name:cat.category+' window',category:cat.category,wtype:'corner',qty:1,profit:20,alDiscount:0,
-      wings:wingTypes.map(t=>newWing(t)),jointAngles:angles,_open:true};
+      wings,jointAngles:angles,jointButt:butt,_open:true};
     q.windows.push(w); save(); cloudSaveQuote(q); renderWindows();
     return;
   }
@@ -6323,6 +6347,15 @@ function setJointAngle(parentId,jointIdx,val){
   w.jointAngles=w.jointAngles||[]; w.jointAngles[jointIdx]=num(val)||90;
   save(); cloudSaveQuote(curr()); renderWindows();
 }
+// setJointButt: per-joint "Glass butt joint (no frame)" flag — true skips the Corner Mullion
+// aluminium section entirely for that joint (silicone glass-to-glass only), regardless of whether
+// the wings' series has a "Corner Mullion" part configured in Rates. Default false everywhere
+// (every existing corner/bay window) = zero behavior change — same priced mullion as before.
+function setJointButt(parentId,jointIdx,val){
+  const w=findWinObj(parentId); if(!w||w.wtype!=='corner') return;
+  w.jointButt=w.jointButt||[]; w.jointButt[jointIdx]=!!val;
+  save(); cloudSaveQuote(curr()); renderWindows();
+}
 // findWinObj(id): resolves a window id to its object, searching top-level windows first and then,
 // for every corner/bay window, its nested wings[] — lets the existing per-window editor machinery
 // (upd/toggleWin/pickPartFor/breakdownHTML) work unmodified on a wing, since a wing IS a full
@@ -6363,7 +6396,7 @@ function upd(id,el){
   if(k==='lockType'||k==='handleBrand'){ if(!modelsFor(w.handleBrand,w.lockType,w.wtype).includes(w.handle)) w.handle=''; }
   if(k==='glazing'){ w.glassThk=''; w.glassOuter='Clear'; w.glassInner='Clear'; w.glassOuterThk=''; w.glassInnerThk=''; if(!w.spacer)w.spacer=(DB.rates.spacers[0]||{}).size||''; w.picks={}; }
   save(); cloudSaveQuote(q);
-  const structural=['category','thermal','series','lockType','handleBrand','wtype','glazing','spacer','glassOuterThk','glassInnerThk','dimUnit','netting','netHandleMode','netHandleBrand','nShutters'].includes(k);
+  const structural=['category','thermal','series','lockType','handleBrand','wtype','glazing','spacer','glassOuterThk','glassInnerThk','dimUnit','netting','netHandleMode','netHandleBrand','nShutters','swOverrideMM'].includes(k);
   const r=calcWindow(w), wr=document.getElementById('wr_'+id);
   const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`;
   const sub=wr.querySelector('.wh .muted'); if(sub) sub.textContent=`${w.category||''} · ${w.series||'—'} · ${w.finish||''} · ${dimStr(w)} · Qty ${num(w.qty)||1}`;
@@ -6636,6 +6669,8 @@ function openAddCatalogueItem(editCode){
   // saveCatalogueItem on save — same pattern as _catDivDraft above.
   _catWingsDraft=(existing&&Array.isArray(existing.cornerWings)&&existing.cornerWings.length)?existing.cornerWings.slice():['fixed','casement'];
   _catAnglesDraft=(existing&&Array.isArray(existing.cornerAngles))?existing.cornerAngles.slice():_catWingsDraft.slice(1).map(()=>90);
+  _catButtDraft=(existing&&Array.isArray(existing.cornerButt))?existing.cornerButt.slice():_catWingsDraft.slice(1).map(()=>false);
+  _catSwOverrideDraft=(existing&&Array.isArray(existing.cornerSwOverrides))?existing.cornerSwOverrides.slice():_catWingsDraft.map(()=>0);
   refreshCatWingsUI();
 }
 /* ---- Catalogue "Edit Window Type" Section Formulas / Divider Components (per-code pricing
@@ -6672,27 +6707,32 @@ function updateCatDivRow(i,key,val){ if(!_catDivDraft[i]) return; _catDivDraft[i
    preset read back by addWindow() when this catalogue code is picked onto a quote; every wing's own
    series/size/hardware still gets set per-quote exactly like today's Casement/Fixed/Sliding/Awning
    catalogue items, this only pre-fills the wing COUNT and TYPE and the starting angle(s). ---- */
-let _catWingsDraft=['fixed','casement'], _catAnglesDraft=[90];
-const CAT_WING_TYPES=['fixed','casement','awning','sliding'];
+let _catWingsDraft=['fixed','casement'], _catAnglesDraft=[90], _catButtDraft=[false], _catSwOverrideDraft=[0,0];
+const CAT_WING_TYPES=['fixed','casement','awning','sliding','casement+fixed','awning+fixed','sliding+fixed'];
 function catWingsBuilderHTML(){
   return _catWingsDraft.map((wt,i)=>`
-    ${i>0?`<div class="row" style="align-items:center;gap:8px;margin:4px 0">
+    ${i>0?`<div class="row" style="align-items:center;gap:8px;margin:4px 0;flex-wrap:wrap">
       <span class="muted" style="font-size:11px">Joint ${i} angle</span>
       <input type="number" min="1" max="179" value="${_catAnglesDraft[i-1]??90}" style="width:64px;padding:4px" oninput="setCatAngle(${i-1},this.value)">
-      <span class="muted" style="font-size:11px">°</span></div>`:''}
-    <div class="row" style="align-items:center;gap:8px;margin-bottom:4px">
+      <span class="muted" style="font-size:11px">° (180 = straight run)</span>
+      <label class="muted" style="font-size:11px;display:flex;align-items:center;gap:4px;margin-left:8px"><input type="checkbox" ${_catButtDraft[i-1]?'checked':''} onchange="setCatButt(${i-1},this.checked)">Glass butt joint (no frame)</label>
+      </div>`:''}
+    <div class="row" style="align-items:center;gap:8px;margin-bottom:4px;flex-wrap:wrap">
       <span class="muted" style="font-size:11px;width:54px">Wing ${i+1}</span>
-      <select style="flex:1;padding:5px" onchange="setCatWingType(${i},this.value)">
+      <select style="flex:1;min-width:140px;padding:5px" onchange="setCatWingType(${i},this.value)">
         ${CAT_WING_TYPES.map(t=>`<option value="${t}" ${wt===t?'selected':''}>${t.charAt(0).toUpperCase()+t.slice(1)}</option>`).join('')}
       </select>
+      ${(wt==='sliding'||wt==='sliding+fixed')?`<span class="muted" style="font-size:11px">Shutter width override (mm)</span><input type="number" min="0" value="${_catSwOverrideDraft[i]||''}" placeholder="blank = auto" style="width:110px;padding:4px" oninput="setCatSwOverride(${i},this.value)">`:''}
       ${_catWingsDraft.length>1?`<button type="button" class="ghost sm" style="width:32px;padding:5px;color:var(--danger)" onclick="delCatWing(${i})" title="Remove">✕</button>`:''}
-    </div>`).join('');
+    </div>`).join('')+`<div class="muted" style="font-size:11px;margin-top:2px">Shutter width override: only set this when a sliding wing's shutter is narrower than its track (it parks behind a wider adjacent fixed wing) — enter the shutter's real sash width in mm; that wing's own Opening Width should be set to the full combined width (shutter + the fixed wing it travels behind).</div>`;
 }
 function refreshCatWingsUI(){ const el=document.getElementById('ncWingsBuilder'); if(el) el.innerHTML=catWingsBuilderHTML(); }
-function addCatWing(){ _catWingsDraft.push('fixed'); if(_catWingsDraft.length>1) _catAnglesDraft.push(90); refreshCatWingsUI(); }
-function delCatWing(i){ if(_catWingsDraft.length<=1) return; _catWingsDraft.splice(i,1); _catAnglesDraft.splice(Math.max(0,i-1),1); refreshCatWingsUI(); }
-function setCatWingType(i,val){ _catWingsDraft[i]=val; }
+function addCatWing(){ _catWingsDraft.push('fixed'); _catSwOverrideDraft.push(0); if(_catWingsDraft.length>1){ _catAnglesDraft.push(90); _catButtDraft.push(false); } refreshCatWingsUI(); }
+function delCatWing(i){ if(_catWingsDraft.length<=1) return; _catWingsDraft.splice(i,1); _catSwOverrideDraft.splice(i,1); _catAnglesDraft.splice(Math.max(0,i-1),1); _catButtDraft.splice(Math.max(0,i-1),1); refreshCatWingsUI(); }
+function setCatWingType(i,val){ _catWingsDraft[i]=val; refreshCatWingsUI(); }
 function setCatAngle(i,val){ _catAnglesDraft[i]=num(val)||90; }
+function setCatButt(i,val){ _catButtDraft[i]=!!val; }
+function setCatSwOverride(i,val){ _catSwOverrideDraft[i]=num(val)||0; }
 function toggleCornerFields(v){
   const a=document.getElementById('ncCornerFields'), b=document.getElementById('ncNonCornerFields');
   if(a) a.style.display=(v==='corner')?'':'none';
@@ -7182,6 +7222,8 @@ function saveCatalogueItem(editCode){
   if(wtype==='corner'){
     entry.cornerWings=_catWingsDraft.slice();
     entry.cornerAngles=_catWingsDraft.slice(1).map((_,i)=>num(_catAnglesDraft[i])||90);
+    entry.cornerButt=_catWingsDraft.slice(1).map((_,i)=>!!_catButtDraft[i]);
+    entry.cornerSwOverrides=_catWingsDraft.map((_,i)=>num(_catSwOverrideDraft[i])||0);
   }
   /* gif/img now hold a short Supabase Storage URL (set by uploadCatFile) in the normal case, so they
      ride along in the catalogue entry like any other field — save()'s data:-URL check is what still
