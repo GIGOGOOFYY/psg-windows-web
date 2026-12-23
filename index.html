@@ -7957,11 +7957,15 @@ function renderSysTable(){
   const parts=DB.rates.systems[sys], fins=SEED.finishes;
   const sysWidths=sysWidthsList();
   // Curtain Wall's own sections (CW Mullion/CW Transom) and Corner Mullion are both Curtain-Wall-family
-  // concepts — per the user, neither belongs on an ordinary window system (MODERNA, ECONOMY, ...), so
-  // both groups only show on whichever system(s) were tagged "Curtain Wall" via +New System's own
-  // prompt (or by hand in DB.rates.systemMeta).
+  // concepts, and ordinary window sections (Outer/Shutter/Interlock/Divider/Bidding/Net) make no sense
+  // on a Curtain Wall system — so the two sets are mutually exclusive, not just additive: a system
+  // tagged Curtain Wall (via +New System's own prompt, or by hand in DB.rates.systemMeta) sees ONLY
+  // Corner + Curtain Wall; every ordinary system sees everything else, and never those two.
   const sysIsCurtainWall=(customSystemMeta(sys).wtypes||[]).includes('curtainwall');
-  const secGroups=SEC_GROUPS.filter(([grp])=>(grp!=='Curtain Wall'&&grp!=='Corner')||sysIsCurtainWall);
+  const secGroups=SEC_GROUPS.filter(([grp])=>{
+    const isCwFamily=grp==='Curtain Wall'||grp==='Corner';
+    return sysIsCurtainWall?isCwFamily:!isCwFamily;
+  });
 
   // Width checkboxes per row
   const widthCks=(p,i)=>sysWidths.map(w=>{
