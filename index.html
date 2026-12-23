@@ -7890,7 +7890,7 @@ function renderRates(){
    </div>
    <div class="card" style="margin-top:16px">
      <div class="hd"><b>Curtain Wall Hardware</b>
-       <select id="cwHWSel" onchange="renderCwHWTable();if(ERL)restrictRates()">${sysNames.map(s=>`<option>${s}</option>`).join('')}</select>
+       <select id="cwHWSel" onchange="renderCwHWTable();if(ERL)restrictRates()">${cwHWSeriesList().map(s=>`<option>${s}</option>`).join('')}</select>
      </div>
      <div class="bd muted" style="font-size:11.5px;padding:6px 16px">Per-piece structural hardware for Curtain Wall windows (Bracket A/B, Cleat C, Splice D1, Slab Anchor D2) — pick whichever system the curtain wall's mullion/transom profile is on and set its bracket rates. Quantities are calculated automatically from the module grid, so there's no Qty Formula here — just a rate per piece.</div>
      <div id="cwHWTable" style="overflow:auto"></div>
@@ -8192,12 +8192,25 @@ const CW_BRACKET_ROWS=[
   ['Splice D1','Splice D1 — Mullion joint (qty = splices-per-mullion × mullions)'],
   ['Slab Anchor D2','Slab Anchor D2 (qty = mullions × slab-flagged lines)'],
 ];
+// Systems to list in the Curtain Wall Hardware dropdown: ONLY systems tagged Curtain Wall (via +New
+// System's own prompt, or by hand in DB.rates.systemMeta) — same scoping as Sliding Hardware shows
+// only sliding-tagged series and Casement Hardware shows only casement/awning-tagged series. Unlike
+// hwSeriesList(), this never falls back to a built-in seed list — no built-in series is ever Curtain
+// Wall, so there's nothing to seed with.
+function cwHWSeriesList(){
+  return Object.keys(DB.rates.systems||{}).filter(name=>{
+    if(SEED_SERIES_SET.has(name)) return false;
+    const meta=customSystemMeta(name);
+    return (meta.wtypes||[]).includes('curtainwall');
+  });
+}
 function renderCwHWTable(){
-  const sys=val('cwHWSel')||Object.keys(DB.rates.systems)[0];
+  const sys=val('cwHWSel')||cwHWSeriesList()[0];
+  const el=document.getElementById('cwHWTable'); if(!el) return;
+  if(!sys){ el.innerHTML=`<div class="muted" style="font-size:12px;padding:6px 0">No Curtain Wall system yet — use "+ New System" above and answer Yes to "Is this a Curtain Wall system?" to create one.</div>`; return; }
   if(!DB.rates.curtainWallHardware) DB.rates.curtainWallHardware={};
   if(!DB.rates.curtainWallHardware[sys]) DB.rates.curtainWallHardware[sys]={};
   const rates=DB.rates.curtainWallHardware[sys];
-  const el=document.getElementById('cwHWTable'); if(!el) return;
   el.innerHTML=`<table style="min-width:420px"><thead><tr><th>Bracket / Connector</th><th class="right">Rate (Rs / pc)</th></tr></thead><tbody>
     ${CW_BRACKET_ROWS.map(([key,label])=>`<tr>
       <td>${esc(label)}</td>
