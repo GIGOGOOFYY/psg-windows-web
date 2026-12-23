@@ -6248,6 +6248,17 @@ function pickPartFor(id,section,partName){
 }
 function addWindow(code){
   const q=curr(), cat=code?DB.rates.catalogue.find(c=>c.code===code):null;
+  if(cat && cat.wtype==='corner'){
+    // Corner/Bay catalogue item: instantiate its saved wing-type/joint-angle preset into real wings
+    // (via newWing, the same builder addCornerWindow uses) — series/size/hardware are picked per
+    // wing on the quote, exactly as for any other catalogue item's fields.
+    const wingTypes=(cat.cornerWings&&cat.cornerWings.length)?cat.cornerWings:['fixed','casement'];
+    const angles=(cat.cornerAngles&&cat.cornerAngles.length===wingTypes.length-1)?cat.cornerAngles.slice():wingTypes.slice(1).map(()=>90);
+    const w={id:uid(),code,name:cat.category+' window',category:cat.category,wtype:'corner',qty:1,profit:20,alDiscount:0,
+      wings:wingTypes.map(t=>newWing(t)),jointAngles:angles,_open:true};
+    q.windows.push(w); save(); cloudSaveQuote(q); renderWindows();
+    return;
+  }
   // Use the catalogue's own Window Type (cat.wtype) when it's set, not the broad Category field —
   // category is just a display grouping (e.g. "Sliding") and can't tell a plain sliding window apart
   // from a sliding+fixed combo (same category, different wtype); typeFor(category) can only ever
@@ -6516,6 +6527,7 @@ function openAddCatalogueItem(editCode){
       _gridDraft=layoutGridDefault();
     }
   }
+  const _wtypeInit=existing?existing.wtype:'casement';
   showModal(`<div class="hd"><h3>${editCode?'Edit':'Add'} Window Type</h3><button class="ghost sm" onclick="closeModal()">✕</button></div>
    <div class="bd" style="display:flex;flex-direction:column;gap:12px">
      <div class="f2">
@@ -6532,8 +6544,9 @@ function openAddCatalogueItem(editCode){
      </div>
      <div class="f2">
        <div><label style="font-size:12px;font-weight:600">Window Type</label>
-         <select id="ncWtype" style="width:100%;margin-top:4px">
+         <select id="ncWtype" style="width:100%;margin-top:4px" onchange="toggleCornerFields(this.value)">
            ${['casement','sliding','fixed','awning','lift-slide','door','casement+fixed','awning+fixed','sliding+fixed'].map(t=>`<option value="${t}" ${existing&&existing.wtype===t?'selected':''}>${t.split('+').map(p=>p.charAt(0).toUpperCase()+p.slice(1)).join(' + ')}</option>`).join('')}
+           <option value="corner" ${existing&&existing.wtype==='corner'?'selected':''}>Corner / Bay</option>
          </select></div>
        <div><label style="font-size:12px;font-weight:600">Handle Qty</label>
          <input id="ncHq" type="number" min="0" max="10" value="${existing?existing.handleQty:1}" style="width:100%;margin-top:4px"></div>
@@ -6549,6 +6562,13 @@ function openAddCatalogueItem(editCode){
          ${['none','horizontal','vertical','both'].map(d=>`<option value="${d}" ${existing&&(existing.dividerDir||'none')===d?'selected':''}>${d.charAt(0).toUpperCase()+d.slice(1)}</option>`).join('')}
        </select></div>
 
+     <div id="ncCornerFields" style="${_wtypeInit==='corner'?'':'display:none'};border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--panel2)">
+       <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--accent);margin-bottom:8px">Wings</div>
+       <div class="muted" style="font-size:11px;margin-bottom:10px">How many wings this Corner/Bay template starts with, each wing's opening type, and the angle at each joint (90° = square corner, any other value = bay). Picking this catalogue item onto a quote pre-fills these wings — every wing's series, size and hardware are still set per quote, same as any other window.</div>
+       <div id="ncWingsBuilder"></div>
+       <button type="button" class="ghost sm" style="width:100%;margin-top:6px" onclick="addCatWing()">+ Add wing</button>
+     </div>
+     <div id="ncNonCornerFields" style="${_wtypeInit==='corner'?'display:none':''}">
      <div style="border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--panel2)">
        <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--accent);margin-bottom:8px">
          Section Formulas <span style="font-size:10px;background:var(--accent2);border-radius:6px;padding:2px 6px;font-weight:700">optional override</span>
@@ -6590,6 +6610,7 @@ function openAddCatalogueItem(editCode){
        <input id="ncOpeningFile" type="file" accept=".json,application/json" style="margin-top:4px;display:block" onchange="handleOpeningFileUpload(this)">
        <div id="ncOpeningPreview" style="margin-top:8px">${openingPreviewHTML(_openingDraft)}</div>
      </div>
+     </div>
 
      <div><label style="font-size:12px;font-weight:600">Web Image / GIF <span style="font-weight:400;color:#888;text-transform:none">(animated GIF or PNG — shown in app)</span></label>
        <input id="ncGifFile" type="file" accept="image/*,.gif" style="margin-top:4px" onchange="previewCatGif(this)">
@@ -6610,6 +6631,12 @@ function openAddCatalogueItem(editCode){
   _catDivDraft=(existing&&Array.isArray(existing.dividers))?existing.dividers.map(r=>({...r})):[];
   refreshCatDivUI();
   renderLayoutCanvas();
+  // _catWingsDraft/_catAnglesDraft: working copy of this Corner/Bay catalogue code's wing-type
+  // preset, edited in place by addCatWing/delCatWing/setCatWingType/setCatAngle and read back by
+  // saveCatalogueItem on save — same pattern as _catDivDraft above.
+  _catWingsDraft=(existing&&Array.isArray(existing.cornerWings)&&existing.cornerWings.length)?existing.cornerWings.slice():['fixed','casement'];
+  _catAnglesDraft=(existing&&Array.isArray(existing.cornerAngles))?existing.cornerAngles.slice():_catWingsDraft.slice(1).map(()=>90);
+  refreshCatWingsUI();
 }
 /* ---- Catalogue "Edit Window Type" Section Formulas / Divider Components (per-code pricing
    override, see calcWindow's _outerOv/_shutterOv/_divRows) ---- */
@@ -6641,6 +6668,36 @@ function addCatDivRow(){
 }
 function removeCatDivRow(i){ _catDivDraft.splice(i,1); refreshCatDivUI(); }
 function updateCatDivRow(i,key,val){ if(!_catDivDraft[i]) return; _catDivDraft[i][key]=key==='qty'?num(val):val; catFormulaPreview(); }
+/* ---- Catalogue "Edit Window Type" Wings preset (Corner/Bay only) — a saved wing-type/joint-angle
+   preset read back by addWindow() when this catalogue code is picked onto a quote; every wing's own
+   series/size/hardware still gets set per-quote exactly like today's Casement/Fixed/Sliding/Awning
+   catalogue items, this only pre-fills the wing COUNT and TYPE and the starting angle(s). ---- */
+let _catWingsDraft=['fixed','casement'], _catAnglesDraft=[90];
+const CAT_WING_TYPES=['fixed','casement','awning','sliding'];
+function catWingsBuilderHTML(){
+  return _catWingsDraft.map((wt,i)=>`
+    ${i>0?`<div class="row" style="align-items:center;gap:8px;margin:4px 0">
+      <span class="muted" style="font-size:11px">Joint ${i} angle</span>
+      <input type="number" min="1" max="179" value="${_catAnglesDraft[i-1]??90}" style="width:64px;padding:4px" oninput="setCatAngle(${i-1},this.value)">
+      <span class="muted" style="font-size:11px">°</span></div>`:''}
+    <div class="row" style="align-items:center;gap:8px;margin-bottom:4px">
+      <span class="muted" style="font-size:11px;width:54px">Wing ${i+1}</span>
+      <select style="flex:1;padding:5px" onchange="setCatWingType(${i},this.value)">
+        ${CAT_WING_TYPES.map(t=>`<option value="${t}" ${wt===t?'selected':''}>${t.charAt(0).toUpperCase()+t.slice(1)}</option>`).join('')}
+      </select>
+      ${_catWingsDraft.length>1?`<button type="button" class="ghost sm" style="width:32px;padding:5px;color:var(--danger)" onclick="delCatWing(${i})" title="Remove">✕</button>`:''}
+    </div>`).join('');
+}
+function refreshCatWingsUI(){ const el=document.getElementById('ncWingsBuilder'); if(el) el.innerHTML=catWingsBuilderHTML(); }
+function addCatWing(){ _catWingsDraft.push('fixed'); if(_catWingsDraft.length>1) _catAnglesDraft.push(90); refreshCatWingsUI(); }
+function delCatWing(i){ if(_catWingsDraft.length<=1) return; _catWingsDraft.splice(i,1); _catAnglesDraft.splice(Math.max(0,i-1),1); refreshCatWingsUI(); }
+function setCatWingType(i,val){ _catWingsDraft[i]=val; }
+function setCatAngle(i,val){ _catAnglesDraft[i]=num(val)||90; }
+function toggleCornerFields(v){
+  const a=document.getElementById('ncCornerFields'), b=document.getElementById('ncNonCornerFields');
+  if(a) a.style.display=(v==='corner')?'':'none';
+  if(b) b.style.display=(v==='corner')?'none':'';
+}
 /* ---- Catalogue "Edit Window Type" Elevation Layout Override: a true rows×cols grid-with-merged-
    cells editor. Each cell is {r0,c0,r1,c1,open} and the full cells[] array always exactly tiles the
    colFracs.length x rowFracs.length grid (no gaps, no overlaps). Unlike the earlier column-primary
@@ -7122,6 +7179,10 @@ function saveCatalogueItem(editCode){
   const viewFromOutside=viewFromOutsideEl?!!viewFromOutsideEl.checked:false;
   const openingData=_openingDraft||null;
   const entry={category:cat,wtype,handleQty:hq,shutterQty:sq,dividerQty:dq,dividerDir:ddir,outerFormula,shutterFormula,dividers,layoutOverride,viewFromOutside,openingData};
+  if(wtype==='corner'){
+    entry.cornerWings=_catWingsDraft.slice();
+    entry.cornerAngles=_catWingsDraft.slice(1).map((_,i)=>num(_catAnglesDraft[i])||90);
+  }
   /* gif/img now hold a short Supabase Storage URL (set by uploadCatFile) in the normal case, so they
      ride along in the catalogue entry like any other field — save()'s data:-URL check is what still
      protects against bloat for any code not yet migrated off the old inline-base64 format. */
