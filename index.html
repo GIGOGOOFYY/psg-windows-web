@@ -4460,6 +4460,12 @@ function migrateComboWtypeRevert(quotes,catalogue){
       if(!w.code) return;
       const c=byCode[w.code];
       if(!c||!c.wtype) return;
+      // 'corner' is never derivable from typeFor(category) at all — Corner/Bay has no entry in
+      // IL.categoryType, so typeFor('Corner / Bay') silently falls back to 'casement'. Without this
+      // guard, every Corner/Bay window gets its wtype stomped from 'corner' back to 'casement' on
+      // every load/cloud-sync (this migration's "restore the combo type" logic treats that fallback
+      // as if it were the window's real original type, which it never was).
+      if(c.wtype==='corner'||w.wtype==='corner') return;
       const orig=typeFor(c.category);
       if(w.wtype===c.wtype && c.wtype!==orig){ w.wtype=orig; ch=true; }
     });
