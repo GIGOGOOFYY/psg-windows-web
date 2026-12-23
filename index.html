@@ -8078,11 +8078,19 @@ function promptAddSystem(){
   if(!name||!name.trim()) return;
   const key=name.trim().toUpperCase();
   if(DB.rates.systems[key]){ toast('System "'+key+'" already exists'); return; }
-  const isSliding=confirm('Which window types will "'+key+'" be used for?\n\nOK = Sliding windows\nCancel = Casement / Fixed / Awning (openable) windows');
-  const isThermal=confirm('Is "'+key+'" a thermal-break system?\n\nOK = Yes, thermal break\nCancel = No, non-thermal');
+  // Curtain Wall is a structural system, not one of the sliding/casement/fixed/awning window types
+  // the next two questions classify — asking them for a curtain-wall system is misleading (its
+  // answer has no effect: seriesFor('curtainwall',...) always offers every registered system,
+  // ignoring this wtype/thermal scoping entirely). Ask up front and skip straight past both.
+  const isCurtainWall=confirm('Is "'+key+'" a Curtain Wall system (structural mullion/transom + bracket hardware, not a sliding/casement/fixed/awning window)?\n\nOK = Yes, Curtain Wall\nCancel = No, it\'s an ordinary window system');
+  let isSliding=false, isThermal=false;
+  if(!isCurtainWall){
+    isSliding=confirm('Which window types will "'+key+'" be used for?\n\nOK = Sliding windows\nCancel = Casement / Fixed / Awning (openable) windows');
+    isThermal=confirm('Is "'+key+'" a thermal-break system?\n\nOK = Yes, thermal break\nCancel = No, non-thermal');
+  }
   DB.rates.systems[key]=[];
   DB.rates.systemMeta=DB.rates.systemMeta||{};
-  DB.rates.systemMeta[key]={thermal:isThermal?'YES':'NO',wtypes:isSliding?['sliding']:['casement','fixed','awning']};
+  DB.rates.systemMeta[key]=isCurtainWall?{thermal:'NO',wtypes:['curtainwall']}:{thermal:isThermal?'YES':'NO',wtypes:isSliding?['sliding']:['casement','fixed','awning']};
   save();
   toast('System "'+key+'" created — use + Add Part to add profiles');
   renderRates();
