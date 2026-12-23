@@ -7922,6 +7922,15 @@ const SEC_GROUPS=[
   ['Divider',     ['Divider']],
   ['Bidding',     ['Bidding Bottom','Bidding Top','Bidding Height']],
   ['Net',         ['Net Bottom','Net Top','Net Height']],
+  // Corner/Bay joint mullion (see calcCornerWindow) — was previously unreachable in this table, so a
+  // Corner/Bay window's joint mullion silently priced at Rs 0 with no way for the admin to fix it.
+  ['Corner',      ['Corner Mullion']],
+  // Curtain Wall (see calcCurtainWallWindow): CW Mullion/CW Transom are the aluminium profile rft
+  // lines; Bracket A/B, Cleat C, Splice D1 and Slab Anchor D2 are the structural hardware, priced per
+  // piece through this SAME parts table rather than a separate rates screen. One part can be ticked
+  // for both CW Mullion and CW Transom if the same profile serves as both (per the user's own plan),
+  // or for several bracket types if one SKU covers more than one role.
+  ['Curtain Wall',['CW Mullion','CW Transom','Bracket A','Bracket B','Cleat C','Splice D1','Slab Anchor D2']],
 ];
 const ALL_SECTIONS=SEC_GROUPS.flatMap(([,s])=>s);
 // Width options available for system profiles — see sysWidthsList() (defined near widthsFor): this is
