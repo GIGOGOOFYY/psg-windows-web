@@ -5506,19 +5506,33 @@ function calcCurtainWallWindow(w){
     outer_height:OH,
     outer_width:OW,
   };
-  const cwHwNameKey=n=>String(n||'').trim().toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'');
-  const CW_HW_TERM_RE=/^([a-z0-9_]+)(?:[*x]([\d.]+))?$/i;
+  // Normalizes any spelling of a row's name down to the same snake_case key: splits camelCase/
+  // PascalCase boundaries first (so "CornerBracket", typed as one run-together word with no space,
+  // still splits the same as "Corner Bracket" typed with one), then lowercases and collapses every
+  // other separator (spaces, punctuation) to underscores. Used both to record a row's own key in
+  // priorByName and to resolve a later row's formula reference to it, so "Corner Bracket", "corner
+  // bracket", "CornerBracket" and "corner_bracket" are all the same reference.
+  const cwHwNameKey=n=>String(n||'').trim().replace(/([a-z0-9])([A-Z])/g,'$1_$2').toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'');
+  // Allows a name REFERENCE to contain spaces exactly as the admin typed the row's name (e.g.
+  // "Corner Bracket*2"), not just its normalized snake_case form (e.g. "corner_bracket*2") — both must
+  // resolve to the same row, since an admin referencing a row by eye will naturally type it with
+  // spaces and the case it's shown in. Non-greedy name group so the optional *N multiplier still binds
+  // to the tail rather than being swallowed into the name.
+  const CW_HW_TERM_RE=/^([a-z0-9_ ]+?)(?:[*x]([\d.]+))?$/i;
   const evalCwHwQty=(qty,priorByName)=>{
     if(typeof qty==='number') return qty;
-    const s=String(qty||'').trim().replace(/\s/g,'');
+    const s=String(qty||'').trim();
     if(!s) return 0;
-    const kwVal=k=>{ const kl=k.toLowerCase(); return cwHwBaseKw[kl]!==undefined?cwHwBaseKw[kl]:priorByName[kl]; };
+    // Normalize a captured name reference the SAME way a row's own name is normalized when it's
+    // recorded in priorByName (cwHwNameKey) — so "Corner Bracket", "corner bracket" and
+    // "corner_bracket" all resolve to whatever row is actually named "Corner Bracket".
+    const kwVal=name=>{ const k=cwHwNameKey(name); return cwHwBaseKw[k]!==undefined?cwHwBaseKw[k]:priorByName[k]; };
     const parts=s.match(/[+-]?[^+-]+/g);
     if(!parts) return num(s)||0;
     let total=0, matchedAny=false;
     for(const p of parts){
-      const sign=p[0]==='-'?-1:1;
-      const body=(p[0]==='+'||p[0]==='-')?p.slice(1):p;
+      const sign=p.trim()[0]==='-'?-1:1;
+      const body=((p.trim()[0]==='+'||p.trim()[0]==='-')?p.trim().slice(1):p).trim();
       if(!body) continue;
       const tm=body.match(CW_HW_TERM_RE);
       const v=tm?kwVal(tm[1]):undefined;
@@ -7979,7 +7993,7 @@ function renderRates(){
        <button class="ghost sm" onclick="addCwHWItem()">+ Add Item</button>
      </div>
      <div class="bd muted" style="font-size:11.5px;padding:6px 16px">Per-piece structural hardware for Curtain Wall windows (brackets, cleats, splices, anchors, or anything else you add) — add, rename, reformula or delete items freely, pick whichever system the curtain wall's mullion/transom profile is on, and set each item's own Qty Formula, unit and rate.
-       <b>Qty Formula keywords:</b> <code>corner_count</code> (always 4) · <code>mullion_count</code> (total verticals) · <code>line_count</code> (total horizontals incl. head/sill) · <code>straight_mullion_count</code> (mullion_count − 2, i.e. excluding the two corner mullions) · <code>transom_seg_count</code> (mullion bays × lines) · <code>splice_count</code> (mullion joints needed for the chosen stock length) · <code>slab_count</code> (mullions × slab-flagged lines) · <code>outer_height</code> / <code>outer_width</code> (ft) — multiplier works (<code>straight_mullion_count*2</code>), and so does naming an earlier row in this same list as its own keyword: e.g. a row named "Corner Bracket" can be referenced by a later row's formula as <code>corner_bracket*2</code>.</div>
+       <b>Qty Formula keywords:</b> <code>corner_count</code> (always 4) · <code>mullion_count</code> (total verticals) · <code>line_count</code> (total horizontals incl. head/sill) · <code>straight_mullion_count</code> (mullion_count − 2, i.e. excluding the two corner mullions) · <code>transom_seg_count</code> (mullion bays × lines) · <code>splice_count</code> (mullion joints needed for the chosen stock length) · <code>slab_count</code> (mullions × slab-flagged lines) · <code>outer_height</code> / <code>outer_width</code> (ft) — multiplier works (<code>straight_mullion_count*2</code>), and so does naming an earlier row in this same list as its own keyword: e.g. a row named "Corner Bracket" can be referenced by a later row's formula as <code>corner_bracket*2</code> <i>or</i> <code>Corner Bracket*2</code> — spacing and case don't matter, only the order (a row can only reference one ABOVE it in the list).</div>
      <div id="cwHWTable" style="overflow:auto"></div>
    </div>
 `;
