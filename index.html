@@ -4230,6 +4230,23 @@ function load(){ let s=null; try{s=JSON.parse(localStorage.getItem(LS_KEY));}cat
   if(!s.rates.slidingHardware) s.rates.slidingHardware={};
   if(!s.rates.fixedHardware) s.rates.fixedHardware={};
   if(!s.rates.curtainWallHardware) s.rates.curtainWallHardware={};
+  /* ---- migrate Curtain Wall Hardware from the old fixed 5-row flat-rate shape ({label:rate}) to the
+     new fully-editable array shape ([{name,qty,unit,rate}]) — default formulas reproduce the exact
+     old hardcoded quantities 1:1, so a series that already had rates typed in prices identically. ---- */
+  (function(){
+    const CW_HW_LEGACY_DEFAULTS=[
+      ['Bracket A','corner_count'],['Bracket B','straight_mullion_count*2'],
+      ['Cleat C','transom_seg_count*2'],['Splice D1','splice_count'],['Slab Anchor D2','slab_count'],
+    ];
+    Object.keys(s.rates.curtainWallHardware).forEach(sys=>{
+      const v=s.rates.curtainWallHardware[sys];
+      if(v && !Array.isArray(v)){
+        s.rates.curtainWallHardware[sys]=CW_HW_LEGACY_DEFAULTS
+          .filter(([label])=>v[label]!==undefined)
+          .map(([label,qty])=>({name:label,qty,unit:'pc',rate:num(v[label])||0}));
+      }
+    });
+  })();
   /* ---- migrate old hinge winType: 'casement' used to mean both casement & awning ---- */
   if(s.rates.hingeMeta){ Object.keys(s.rates.hingeMeta).forEach(k=>{ if((s.rates.hingeMeta[k].winType||'')==='casement' && !s.rates.hingeMeta[k]._wt_migrated){ s.rates.hingeMeta[k].winType='both'; s.rates.hingeMeta[k]._wt_migrated=true; } }); }
   /* migrate: ensure all users have perms object */
@@ -5461,23 +5478,59 @@ function calcCurtainWallWindow(w){
   addCwSec('Pressure Plate','Pressure Plate',memberRunFt);
   addCwSec('U-Insert','U-Insert',memberRunFt);
   const aluminium=sec.reduce((s,x)=>s+x.amount,0);
-  // Bracket/connector hardware is priced per piece through its own Curtain Wall Hardware table
-  // (DB.rates.curtainWallHardware[series]), not through the aluminium profile parts catalogue — these
-  // aren't profile cuts, so there's no width/finish-based part to pick, just a flat rate per series.
-  const addCwHw=(label,section,qty)=>{
-    qty=Math.max(0,Math.round(qty));
-    if(qty<=0) return;
-    const rate=num(((DB.rates.curtainWallHardware||{})[series]||{})[section])||0;
-    hw.push({label,qty,rate,unit:'pc',amount:qty*rate,note:''});
-  };
-  addCwHw('Bracket A (Corner, L-shape)','Bracket A',4);
-  addCwHw('Bracket B (Straight run, T-shape)','Bracket B',2*Math.max(0,mullionCount-2));
-  addCwHw('Cleat C (Transom-to-Mullion)','Cleat C',2*nCols*lineCount);
+  // Bracket/connector hardware is priced per piece through its own fully-editable Curtain Wall
+  // Hardware table (DB.rates.curtainWallHardware[series] = [{name,qty,unit,rate}]), not through the
+  // aluminium profile parts catalogue — these aren't profile cuts, so there's no width/finish-based
+  // part to pick, just a name/formula/unit/rate the admin can add, delete or reformula freely.
   const stockLenFt=Math.max(1,num(w.cwStockLen)||20);
   const splicesPerMullion=Math.max(0,Math.ceil(OH/stockLenFt)-1);
-  addCwHw('Splice D1 (Mullion joint)','Splice D1',splicesPerMullion*mullionCount);
   const slabLineCount=cwSlabLines(w).filter(Boolean).length;
-  addCwHw('Slab Anchor D2','Slab Anchor D2',mullionCount*slabLineCount);
+  // Fixed geometry keywords every Curtain Wall Hardware qty formula can use, plus — chained, in list
+  // order — any EARLIER row's own name in the same list (normalized to snake_case) as a live reference
+  // to that row's already-computed qty, e.g. a "Corner Bracket" row (qty 4) followed by an "Anchor
+  // Bolt" row with formula "corner_bracket*2".
+  const cwHwBaseKw={
+    corner_count:4,
+    mullion_count:mullionCount,
+    line_count:lineCount,
+    straight_mullion_count:Math.max(0,mullionCount-2),
+    transom_seg_count:nCols*lineCount,
+    splice_count:splicesPerMullion*mullionCount,
+    slab_count:mullionCount*slabLineCount,
+    outer_height:OH,
+    outer_width:OW,
+  };
+  const cwHwNameKey=n=>String(n||'').trim().toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'');
+  const CW_HW_TERM_RE=/^([a-z0-9_]+)(?:[*x]([\d.]+))?$/i;
+  const evalCwHwQty=(qty,priorByName)=>{
+    if(typeof qty==='number') return qty;
+    const s=String(qty||'').trim().replace(/\s/g,'');
+    if(!s) return 0;
+    const kwVal=k=>{ const kl=k.toLowerCase(); return cwHwBaseKw[kl]!==undefined?cwHwBaseKw[kl]:priorByName[kl]; };
+    const parts=s.match(/[+-]?[^+-]+/g);
+    if(!parts) return num(s)||0;
+    let total=0, matchedAny=false;
+    for(const p of parts){
+      const sign=p[0]==='-'?-1:1;
+      const body=(p[0]==='+'||p[0]==='-')?p.slice(1):p;
+      if(!body) continue;
+      const tm=body.match(CW_HW_TERM_RE);
+      const v=tm?kwVal(tm[1]):undefined;
+      if(tm && v!==undefined){ matchedAny=true; total+=sign*v*(tm[2]?parseFloat(tm[2]):1); }
+      else { const n=parseFloat(body); if(!isNaN(n)){ matchedAny=true; total+=sign*n; } }
+    }
+    return matchedAny?total:(num(s)||0);
+  };
+  const cwHwList=(DB.rates.curtainWallHardware||{})[series]||[];
+  const priorByName={};
+  cwHwList.forEach(it=>{
+    const q=evalCwHwQty(it.qty??1,priorByName);
+    priorByName[cwHwNameKey(it.name)]=q;
+    const qty=Math.max(0,Math.round(q));
+    if(qty<=0||!it.name) return;
+    const rate=num(it.rate)||0;
+    hw.push({label:it.name,qty,rate,unit:it.unit||'pc',amount:qty*rate,note:''});
+  });
   // glass: every cell is a fixed pane, same glazing/thickness throughout this curtain wall
   const dblG=glazing==='Double';
   const hasGlass=dblG?(w.glassOuterThk||w.glassInnerThk):w.glassThk;
@@ -7912,8 +7965,10 @@ function renderRates(){
    <div class="card" style="margin-top:16px">
      <div class="hd"><b>Curtain Wall Hardware</b>
        <select id="cwHWSel" onchange="renderCwHWTable();if(ERL)restrictRates()">${cwHWSeriesList().map(s=>`<option>${s}</option>`).join('')}</select>
+       <button class="ghost sm" onclick="addCwHWItem()">+ Add Item</button>
      </div>
-     <div class="bd muted" style="font-size:11.5px;padding:6px 16px">Per-piece structural hardware for Curtain Wall windows (Bracket A/B, Cleat C, Splice D1, Slab Anchor D2) — pick whichever system the curtain wall's mullion/transom profile is on and set its bracket rates. Quantities are calculated automatically from the module grid, so there's no Qty Formula here — just a rate per piece.</div>
+     <div class="bd muted" style="font-size:11.5px;padding:6px 16px">Per-piece structural hardware for Curtain Wall windows (brackets, cleats, splices, anchors, or anything else you add) — add, rename, reformula or delete items freely, pick whichever system the curtain wall's mullion/transom profile is on, and set each item's own Qty Formula, unit and rate.
+       <b>Qty Formula keywords:</b> <code>corner_count</code> (always 4) · <code>mullion_count</code> (total verticals) · <code>line_count</code> (total horizontals incl. head/sill) · <code>straight_mullion_count</code> (mullion_count − 2, i.e. excluding the two corner mullions) · <code>transom_seg_count</code> (mullion bays × lines) · <code>splice_count</code> (mullion joints needed for the chosen stock length) · <code>slab_count</code> (mullions × slab-flagged lines) · <code>outer_height</code> / <code>outer_width</code> (ft) — multiplier works (<code>straight_mullion_count*2</code>), and so does naming an earlier row in this same list as its own keyword: e.g. a row named "Corner Bracket" can be referenced by a later row's formula as <code>corner_bracket*2</code>.</div>
      <div id="cwHWTable" style="overflow:auto"></div>
    </div>
 `;
@@ -8033,7 +8088,7 @@ function renderSysTable(){
       <th style="min-width:62px;text-align:right" title="Height member cut adj (+mm / -mm)">Cut Adj<br><span style="font-weight:400;font-size:10px">Height</span></th>
       <th style="min-width:62px;text-align:right" title="Width member (bottom/top) cut adj (+mm / -mm)">Cut Adj<br><span style="font-weight:400;font-size:10px">Width</span></th>
       <th style="min-width:160px;text-align:center" title="How much smaller the glass pane is cut than the opening this profile holds it in, per side (mm). 0 = no deduction (glass sized to the raw opening, same as before this existed). Only affects the glass size shown/ordered on the Glass Schedule (and, for Double glazing, the spacer length priced from that same size) — never the aluminium cut list or the window's own sell price.">Glass Ded (mm)<br><span style="font-weight:400;font-size:10px">L / R / T / B</span></th>
-      <th style="min-width:58px;text-align:center" title="Track/shutter count this part is restricted to (e.g. DG-26=2, DG-26P=3) — only matters for Sliding series. A part with no track set applies to any shutter count, same as before this existed.">Track<br><span style="font-weight:400;font-size:10px">(sliding)</span></th>
+      ${sysIsCurtainWall?'':'<th style="min-width:58px;text-align:center" title="Track/shutter count this part is restricted to (e.g. DG-26=2, DG-26P=3) — only matters for Sliding series. A part with no track set applies to any shutter count, same as before this existed.">Track<br><span style="font-weight:400;font-size:10px">(sliding)</span></th>'}
       <th style="min-width:340px">Sections Used</th>
       ${fins.map(f=>`<th class="right" style="min-width:72px">${f}</th>`).join('')}
       <th style="width:36px"></th>
@@ -8055,7 +8110,7 @@ function renderSysTable(){
           <span style="font-size:10px;color:var(--muted,#888);text-align:right" title="Bottom">B</span>
           <input class="gded" type="number" title="Bottom" style="width:44px;text-align:right;padding:2px 4px;font-size:12px" value="${p.glassDedB??0}" onchange="setSysPartField('${jsq(sys)}',${i},'glassDedB',+this.value)">
         </div></td>
-      <td class="right"><input type="number" min="1" style="width:50px;text-align:right" placeholder="All" title="Blank = applies to any shutter count" value="${p.track??''}" onchange="setSysPartField('${jsq(sys)}',${i},'track',this.value?+this.value:null)"></td>
+      ${sysIsCurtainWall?'':`<td class="right"><input type="number" min="1" style="width:50px;text-align:right" placeholder="All" title="Blank = applies to any shutter count" value="${p.track??''}" onchange="setSysPartField('${jsq(sys)}',${i},'track',this.value?+this.value:null)"></td>`}
       <td style="min-width:340px">${secCks(p,i)}</td>
       ${fins.map(f=>`<td class="right"><input style="width:72px;text-align:right" type="number" value="${p.rates[f]??''}" placeholder="—" onchange="setPartRate('${jsq(sys)}',${i},'${f}',this.value)"></td>`).join('')}
       <td><button class="ghost sm danger" onclick="delSysPart('${jsq(sys)}',${i})">✕</button></td>
@@ -8201,18 +8256,12 @@ function addCasHWItem(){
   DB.rates.casementHardware[sys].push({name:'New Item',qty:1,unit:'pc',rate:0});
   save(); renderCasHWTable();
 }
-// Curtain Wall Hardware: Bracket A/B, Cleat C, Splice D1, Slab Anchor D2 — per-piece structural
-// hardware (not aluminium profile cuts), priced per series. Unlike Casement/Fixed/Sliding Hardware,
-// these 5 rows are fixed (no add/delete) and have no Qty Formula field — their quantities are
-// engineering-calculated in calcCurtainWallWindow (4, 2×(mullions-2), etc.), so this table only needs
-// a rate per bracket type per series. DB.rates.curtainWallHardware[series] = {'Bracket A':rate,...}.
-const CW_BRACKET_ROWS=[
-  ['Bracket A','Bracket A — Corner, L-shape (qty = 4 per wall)'],
-  ['Bracket B','Bracket B — Straight run, T-shape (qty = 2 × (mullions − 2))'],
-  ['Cleat C','Cleat C — Transom-to-Mullion (qty = 2 per transom, both ends)'],
-  ['Splice D1','Splice D1 — Mullion joint (qty = splices-per-mullion × mullions)'],
-  ['Slab Anchor D2','Slab Anchor D2 (qty = mullions × slab-flagged lines)'],
-];
+// Curtain Wall Hardware: a fully editable per-series list (DB.rates.curtainWallHardware[series] =
+// [{name,qty,unit,rate}]), same add/rename/reformula/delete shape as Casement/Fixed/Sliding Hardware
+// — no Width Filter / Net Only / Net Type columns, since those are window-specific concepts that
+// don't apply to curtain wall brackets. Qty is a formula string evaluated in calcCurtainWallWindow
+// against CW geometry keywords (see CW_HW_KEYWORDS_HELP in the Rates card) and, chained, against any
+// earlier row in the SAME list by its own (normalized) name.
 // Systems to list in the Curtain Wall Hardware dropdown: ONLY systems tagged Curtain Wall (via +New
 // System's own prompt, or by hand in DB.rates.systemMeta) — same scoping as Sliding Hardware shows
 // only sliding-tagged series and Casement Hardware shows only casement/awning-tagged series. Unlike
@@ -8230,20 +8279,30 @@ function renderCwHWTable(){
   const el=document.getElementById('cwHWTable'); if(!el) return;
   if(!sys){ el.innerHTML=`<div class="muted" style="font-size:12px;padding:6px 0">No Curtain Wall system yet — use "+ New System" above and answer Yes to "Is this a Curtain Wall system?" to create one.</div>`; return; }
   if(!DB.rates.curtainWallHardware) DB.rates.curtainWallHardware={};
-  if(!DB.rates.curtainWallHardware[sys]) DB.rates.curtainWallHardware[sys]={};
-  const rates=DB.rates.curtainWallHardware[sys];
-  el.innerHTML=`<table style="min-width:420px"><thead><tr><th>Bracket / Connector</th><th class="right">Rate (Rs / pc)</th></tr></thead><tbody>
-    ${CW_BRACKET_ROWS.map(([key,label])=>`<tr>
-      <td>${esc(label)}</td>
-      <td class="right"><input style="max-width:100px;text-align:right" type="number" value="${rates[key]||0}" onchange="cwHWSet('${jsq(sys)}','${jsq(key)}',this.value)"></td>
-    </tr>`).join('')}
+  if(!DB.rates.curtainWallHardware[sys]) DB.rates.curtainWallHardware[sys]=[];
+  const items=DB.rates.curtainWallHardware[sys];
+  el.innerHTML=`<table style="min-width:620px"><thead><tr><th>Name</th><th>Qty / Formula</th><th>Unit</th><th class="right">Rate (Rs)</th><th></th></tr></thead><tbody>
+    ${items.map((it,i)=>`<tr>
+      <td><input style="min-width:160px" value="${esc(it.name||'')}" onchange="cwHWSet('${jsq(sys)}',${i},'name',this.value)"></td>
+      <td><input style="max-width:150px" value="${esc(String(it.qty??1))}" placeholder="e.g. corner_count" onchange="cwHWSet('${jsq(sys)}',${i},'qty',this.value)"></td>
+      <td><select style="max-width:70px" onchange="cwHWSet('${jsq(sys)}',${i},'unit',this.value)"><option ${it.unit==='pc'?'selected':''}>pc</option><option ${it.unit==='rft'?'selected':''}>rft</option><option ${it.unit==='Sft'?'selected':''}>Sft</option></select></td>
+      <td class="right"><input style="max-width:90px;text-align:right" type="number" value="${it.rate??0}" onchange="cwHWSet('${jsq(sys)}',${i},'rate',this.value)"></td>
+      <td><button class="ghost sm danger" onclick="cwHWDel('${jsq(sys)}',${i})">✕</button></td></tr>`).join('')}
   </tbody></table>`;
 }
-function cwHWSet(sys,key,v){
-  if(!DB.rates.curtainWallHardware) DB.rates.curtainWallHardware={};
-  if(!DB.rates.curtainWallHardware[sys]) DB.rates.curtainWallHardware[sys]={};
-  DB.rates.curtainWallHardware[sys][key]=num(v);
+function cwHWSet(sys,i,key,v){
+  const it=DB.rates.curtainWallHardware[sys][i];
+  it[key]=key==='rate'?num(v):(key==='qty'?(/^\d/.test(v)?num(v):v):v);
   save(); toast('Saved');
+}
+function cwHWDel(sys,i){ DB.rates.curtainWallHardware[sys].splice(i,1); save(); renderCwHWTable(); }
+function addCwHWItem(){
+  const sys=val('cwHWSel')||cwHWSeriesList()[0];
+  if(!sys) return;
+  if(!DB.rates.curtainWallHardware) DB.rates.curtainWallHardware={};
+  if(!DB.rates.curtainWallHardware[sys]) DB.rates.curtainWallHardware[sys]=[];
+  DB.rates.curtainWallHardware[sys].push({name:'New Item',qty:1,unit:'pc',rate:0});
+  save(); renderCwHWTable();
 }
 function renderFixedHWTable(){
   const sel=document.getElementById('fixHWSel'); if(!sel) return;
