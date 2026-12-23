@@ -5449,6 +5449,17 @@ function calcCurtainWallWindow(w){
   };
   addCwSec('CW Mullion','CW Mullion',mullionCount*OH);
   addCwSec('CW Transom','CW Transom',lineCount*OW);
+  // Cover Plate / Pressure Plate (stick-type) and U-Insert (structural glazing) all run the full
+  // length of EVERY mullion and transom, same as the structural box section itself — one piece
+  // alongside each vertical member, one alongside each horizontal member — so each gets the combined
+  // mullion-run + transom-run total, same silent-zero-until-configured behaviour as every other CW
+  // section: leave it untagged (no Part ticked for that section under this series) and it's simply
+  // skipped, so a Stick-type project tags Cover Plate + Pressure Plate and leaves U-Insert alone,
+  // while a Structural Glazing project tags Cover Plate + U-Insert and leaves Pressure Plate alone.
+  const memberRunFt=mullionCount*OH+lineCount*OW;
+  addCwSec('Cover Plate','Cover Plate',memberRunFt);
+  addCwSec('Pressure Plate','Pressure Plate',memberRunFt);
+  addCwSec('U-Insert','U-Insert',memberRunFt);
   const aluminium=sec.reduce((s,x)=>s+x.amount,0);
   // Bracket/connector hardware is priced per piece through its own Curtain Wall Hardware table
   // (DB.rates.curtainWallHardware[series]), not through the aluminium profile parts catalogue — these
@@ -5516,6 +5527,15 @@ function prodGroupsCurtainWall(w){
   const heightMm=rows.reduce((a,b)=>a+b,0), widthMm=cols.reduce((a,b)=>a+b,0);
   if(series&&hasSection(series,'CW Mullion',null)) g('CW Mullion',partOf('CW Mullion'),[{len:Math.ceil(heightMm),cnt:mullionCount*qty}]);
   if(series&&hasSection(series,'CW Transom',null)) g('CW Transom',partOf('CW Transom'),[{len:Math.ceil(widthMm),cnt:lineCount*qty}]);
+  // Cover Plate / Pressure Plate / U-Insert each run alongside every mullion AND every transom — one
+  // piece per member, cut to that member's own length — same two-piece-length shape as the structural
+  // sections above, just pooled under the one section name each is tagged with.
+  ['Cover Plate','Pressure Plate','U-Insert'].forEach(sec=>{
+    if(series&&hasSection(series,sec,null)) g(sec,partOf(sec),[
+      {len:Math.ceil(heightMm),cnt:mullionCount*qty},
+      {len:Math.ceil(widthMm),cnt:lineCount*qty}
+    ]);
+  });
   return groups;
 }
 function prodGroups(w){
@@ -7946,7 +7966,7 @@ const SEC_GROUPS=[
   // through their own "Curtain Wall Hardware" table below (DB.rates.curtainWallHardware) — same
   // pattern as Casement/Fixed/Sliding Hardware, except their quantities are engineering-calculated
   // (not a user Qty Formula) so that table only needs a rate per bracket type per series.
-  ['Curtain Wall',['CW Mullion','CW Transom']],
+  ['Curtain Wall',['CW Mullion','CW Transom','Cover Plate','Pressure Plate','U-Insert']],
 ];
 const ALL_SECTIONS=SEC_GROUPS.flatMap(([,s])=>s);
 // Width options available for system profiles — see sysWidthsList() (defined near widthsFor): this is
