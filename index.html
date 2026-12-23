@@ -4229,6 +4229,7 @@ function load(){ let s=null; try{s=JSON.parse(localStorage.getItem(LS_KEY));}cat
   if(!s.rates.casementHardware) s.rates.casementHardware={};
   if(!s.rates.slidingHardware) s.rates.slidingHardware={};
   if(!s.rates.fixedHardware) s.rates.fixedHardware={};
+  if(!s.rates.curtainWallHardware) s.rates.curtainWallHardware={};
   /* ---- migrate old hinge winType: 'casement' used to mean both casement & awning ---- */
   if(s.rates.hingeMeta){ Object.keys(s.rates.hingeMeta).forEach(k=>{ if((s.rates.hingeMeta[k].winType||'')==='casement' && !s.rates.hingeMeta[k]._wt_migrated){ s.rates.hingeMeta[k].winType='both'; s.rates.hingeMeta[k]._wt_migrated=true; } }); }
   /* migrate: ensure all users have perms object */
@@ -5451,11 +5452,13 @@ function calcCurtainWallWindow(w){
   addCwSec('CW Mullion','CW Mullion',mullionCount*OH);
   addCwSec('CW Transom','CW Transom',lineCount*OW);
   const aluminium=sec.reduce((s,x)=>s+x.amount,0);
+  // Bracket/connector hardware is priced per piece through its own Curtain Wall Hardware table
+  // (DB.rates.curtainWallHardware[series]), not through the aluminium profile parts catalogue — these
+  // aren't profile cuts, so there's no width/finish-based part to pick, just a flat rate per series.
   const addCwHw=(label,section,qty)=>{
     qty=Math.max(0,Math.round(qty));
-    if(qty<=0||!series||!hasSection(series,section,null)) return;
-    const part=pickPart(series,section,null,(w.picks||{})[section],glazing,0,null);
-    const rate=partRate(part,finish);
+    if(qty<=0) return;
+    const rate=num(((DB.rates.curtainWallHardware||{})[series]||{})[section])||0;
     hw.push({label,qty,rate,unit:'pc',amount:qty*rate,note:''});
   };
   addCwHw('Bracket A (Corner, L-shape)','Bracket A',4);
@@ -7885,12 +7888,20 @@ function renderRates(){
      <div class="bd muted" style="font-size:11.5px;padding:6px 16px">Per-series hardware for Sliding windows. Qty formulas: <code>outer_perim</code>, <code>shutter_perim</code>, <code>outer_area</code>, <code>shutter_area</code>, <code>net_area</code>, <code>shutter_count</code> (no. of shutters — e.g. a per-shutter item like Sliding Wheels: <code>shutter_count*2</code> for 2 wheels per shutter).</div>
      <div id="slideHWTable" style="overflow:auto"></div>
    </div>
+   <div class="card" style="margin-top:16px">
+     <div class="hd"><b>Curtain Wall Hardware</b>
+       <select id="cwHWSel" onchange="renderCwHWTable();if(ERL)restrictRates()">${sysNames.map(s=>`<option>${s}</option>`).join('')}</select>
+     </div>
+     <div class="bd muted" style="font-size:11.5px;padding:6px 16px">Per-piece structural hardware for Curtain Wall windows (Bracket A/B, Cleat C, Splice D1, Slab Anchor D2) — pick whichever system the curtain wall's mullion/transom profile is on and set its bracket rates. Quantities are calculated automatically from the module grid, so there's no Qty Formula here — just a rate per piece.</div>
+     <div id="cwHWTable" style="overflow:auto"></div>
+   </div>
 `;
   renderSysTable();
   renderHandleAccTable();
   renderCasHWTable();
   renderFixedHWTable();
   renderSlideHWTable();
+  renderCwHWTable();
   if(ERL) restrictRates();
 }
 
@@ -7924,13 +7935,17 @@ const SEC_GROUPS=[
   ['Net',         ['Net Bottom','Net Top','Net Height']],
   // Corner/Bay joint mullion (see calcCornerWindow) — was previously unreachable in this table, so a
   // Corner/Bay window's joint mullion silently priced at Rs 0 with no way for the admin to fix it.
+  // Per the user, this is a Curtain-Wall-family concept and should be scoped the same way (see
+  // renderSysTable's secGroups filter) — not shown on ordinary window systems.
   ['Corner',      ['Corner Mullion']],
-  // Curtain Wall (see calcCurtainWallWindow): CW Mullion/CW Transom are the aluminium profile rft
-  // lines; Bracket A/B, Cleat C, Splice D1 and Slab Anchor D2 are the structural hardware, priced per
-  // piece through this SAME parts table rather than a separate rates screen. One part can be ticked
-  // for both CW Mullion and CW Transom if the same profile serves as both (per the user's own plan),
-  // or for several bracket types if one SKU covers more than one role.
-  ['Curtain Wall',['CW Mullion','CW Transom','Bracket A','Bracket B','Cleat C','Splice D1','Slab Anchor D2']],
+  // Curtain Wall (see calcCurtainWallWindow): CW Mullion/CW Transom are the only pieces still priced
+  // as aluminium profile rft lines through this parts table (they're genuine extrusions, same as any
+  // other profile cut). The 5 bracket/connector types (Bracket A/B, Cleat C, Splice D1, Slab Anchor
+  // D2) are per-piece structural hardware, NOT aluminium profile cuts, so they're priced instead
+  // through their own "Curtain Wall Hardware" table below (DB.rates.curtainWallHardware) — same
+  // pattern as Casement/Fixed/Sliding Hardware, except their quantities are engineering-calculated
+  // (not a user Qty Formula) so that table only needs a rate per bracket type per series.
+  ['Curtain Wall',['CW Mullion','CW Transom']],
 ];
 const ALL_SECTIONS=SEC_GROUPS.flatMap(([,s])=>s);
 // Width options available for system profiles — see sysWidthsList() (defined near widthsFor): this is
@@ -7941,14 +7956,12 @@ function renderSysTable(){
   const raw=val('sysSel')||Object.keys(DB.rates.systems)[0]; const sys=raw.replace(' (no rates)','');
   const parts=DB.rates.systems[sys], fins=SEED.finishes;
   const sysWidths=sysWidthsList();
-  // Curtain Wall's own sections (CW Mullion/CW Transom/Bracket A/B/Cleat C/Splice D1/Slab Anchor D2)
-  // only make sense on a system actually used for Curtain Wall — showing them on every ordinary
-  // series (MODERNA, ECONOMY, ...) was confusing clutter with no real use there, so they're scoped to
-  // whichever system(s) were tagged "Curtain Wall" via +New System's own prompt (or by hand in
-  // DB.rates.systemMeta). Corner Mullion stays visible everywhere — a Corner/Bay wing can be on any
-  // ordinary series, so that one genuinely does apply system-wide.
+  // Curtain Wall's own sections (CW Mullion/CW Transom) and Corner Mullion are both Curtain-Wall-family
+  // concepts — per the user, neither belongs on an ordinary window system (MODERNA, ECONOMY, ...), so
+  // both groups only show on whichever system(s) were tagged "Curtain Wall" via +New System's own
+  // prompt (or by hand in DB.rates.systemMeta).
   const sysIsCurtainWall=(customSystemMeta(sys).wtypes||[]).includes('curtainwall');
-  const secGroups=SEC_GROUPS.filter(([grp])=>grp!=='Curtain Wall'||sysIsCurtainWall);
+  const secGroups=SEC_GROUPS.filter(([grp])=>(grp!=='Curtain Wall'&&grp!=='Corner')||sysIsCurtainWall);
 
   // Width checkboxes per row
   const widthCks=(p,i)=>sysWidths.map(w=>{
@@ -8162,6 +8175,37 @@ function addCasHWItem(){
   if(!DB.rates.casementHardware[sys]) DB.rates.casementHardware[sys]=[];
   DB.rates.casementHardware[sys].push({name:'New Item',qty:1,unit:'pc',rate:0});
   save(); renderCasHWTable();
+}
+// Curtain Wall Hardware: Bracket A/B, Cleat C, Splice D1, Slab Anchor D2 — per-piece structural
+// hardware (not aluminium profile cuts), priced per series. Unlike Casement/Fixed/Sliding Hardware,
+// these 5 rows are fixed (no add/delete) and have no Qty Formula field — their quantities are
+// engineering-calculated in calcCurtainWallWindow (4, 2×(mullions-2), etc.), so this table only needs
+// a rate per bracket type per series. DB.rates.curtainWallHardware[series] = {'Bracket A':rate,...}.
+const CW_BRACKET_ROWS=[
+  ['Bracket A','Bracket A — Corner, L-shape (qty = 4 per wall)'],
+  ['Bracket B','Bracket B — Straight run, T-shape (qty = 2 × (mullions − 2))'],
+  ['Cleat C','Cleat C — Transom-to-Mullion (qty = 2 per transom, both ends)'],
+  ['Splice D1','Splice D1 — Mullion joint (qty = splices-per-mullion × mullions)'],
+  ['Slab Anchor D2','Slab Anchor D2 (qty = mullions × slab-flagged lines)'],
+];
+function renderCwHWTable(){
+  const sys=val('cwHWSel')||Object.keys(DB.rates.systems)[0];
+  if(!DB.rates.curtainWallHardware) DB.rates.curtainWallHardware={};
+  if(!DB.rates.curtainWallHardware[sys]) DB.rates.curtainWallHardware[sys]={};
+  const rates=DB.rates.curtainWallHardware[sys];
+  const el=document.getElementById('cwHWTable'); if(!el) return;
+  el.innerHTML=`<table style="min-width:420px"><thead><tr><th>Bracket / Connector</th><th class="right">Rate (Rs / pc)</th></tr></thead><tbody>
+    ${CW_BRACKET_ROWS.map(([key,label])=>`<tr>
+      <td>${esc(label)}</td>
+      <td class="right"><input style="max-width:100px;text-align:right" type="number" value="${rates[key]||0}" onchange="cwHWSet('${jsq(sys)}','${jsq(key)}',this.value)"></td>
+    </tr>`).join('')}
+  </tbody></table>`;
+}
+function cwHWSet(sys,key,v){
+  if(!DB.rates.curtainWallHardware) DB.rates.curtainWallHardware={};
+  if(!DB.rates.curtainWallHardware[sys]) DB.rates.curtainWallHardware[sys]={};
+  DB.rates.curtainWallHardware[sys][key]=num(v);
+  save(); toast('Saved');
 }
 function renderFixedHWTable(){
   const sel=document.getElementById('fixHWSel'); if(!sel) return;
