@@ -7941,6 +7941,14 @@ function renderSysTable(){
   const raw=val('sysSel')||Object.keys(DB.rates.systems)[0]; const sys=raw.replace(' (no rates)','');
   const parts=DB.rates.systems[sys], fins=SEED.finishes;
   const sysWidths=sysWidthsList();
+  // Curtain Wall's own sections (CW Mullion/CW Transom/Bracket A/B/Cleat C/Splice D1/Slab Anchor D2)
+  // only make sense on a system actually used for Curtain Wall — showing them on every ordinary
+  // series (MODERNA, ECONOMY, ...) was confusing clutter with no real use there, so they're scoped to
+  // whichever system(s) were tagged "Curtain Wall" via +New System's own prompt (or by hand in
+  // DB.rates.systemMeta). Corner Mullion stays visible everywhere — a Corner/Bay wing can be on any
+  // ordinary series, so that one genuinely does apply system-wide.
+  const sysIsCurtainWall=(customSystemMeta(sys).wtypes||[]).includes('curtainwall');
+  const secGroups=SEC_GROUPS.filter(([grp])=>grp!=='Curtain Wall'||sysIsCurtainWall);
 
   // Width checkboxes per row
   const widthCks=(p,i)=>sysWidths.map(w=>{
@@ -7954,7 +7962,7 @@ function renderSysTable(){
   const secCks=(p,i)=>{
     const secs=partSections(p);
     const hasBidding=secs.some(s=>s.startsWith('Bidding'));
-    return SEC_GROUPS.map(([grp,members])=>{
+    return secGroups.map(([grp,members])=>{
       const boxes=members.map(s=>{
         const chk=secs.includes(s)?'checked':'';
         const lbl=s.replace(grp+' ','').replace(grp,'').trim()||grp;
