@@ -4330,6 +4330,15 @@ function migrateBuiltinSystemMetaCleanup(rates){
   if(rates.systemMeta['DG_SLIDING']) delete rates.systemMeta['DG_SLIDING'];
 }
 function seriesFor(wtype,thermal){
+  // Curtain Wall isn't tied to a thermal-scoped built-in list the way casement/sliding/etc. are — it's
+  // its own structural system, so every configured series/system (built-in + custom, either thermal
+  // value) is offered; admin usually adds a dedicated system (e.g. a custom "CURTAIN_WALL" system via
+  // Rates → Systems → + New System) and tags its CW Mullion/CW Transom/bracket parts there.
+  if(wtype==='curtainwall'){
+    const set=new Set(SEED_SERIES_SET);
+    Object.keys(DB.rates.systems||{}).forEach(name=>set.add(name));
+    return [...set];
+  }
   // combo types use their primary type's series list
   const base=wtype==='casement+fixed'?'casement':wtype==='awning+fixed'?'awning':wtype==='sliding+fixed'?'sliding':wtype;
   const t=IL.thermal[base]||IL.thermal.casement;
@@ -4609,7 +4618,13 @@ function designSections(w,series){ const {des,g}=resolveG(w,series);
   const bidding = (des.bidding===null && isFixedWin) ? 2*(num(g[4])+num(g[5])) : biddingRaw;
   return {g,des,outer,divider:evalExpr(des.divider,g,series),
     bidding,netting:evalExpr(des.netting,g,series),shutter:evalExpr(des.shutter,g,series)}; }
-function dimsOf(w){ const {g}=resolveG(w,w.series); const OH=num(g[4]),OW=num(g[5]);
+function dimsOf(w){
+  if((w.wtype||'casement')==='curtainwall'){
+    const widthMm=cwCols(w).reduce((a,b)=>a+b,0), heightMm=cwRows(w).reduce((a,b)=>a+b,0);
+    const OH=heightMm/FT_MM, OW=widthMm/FT_MM;
+    return {OH,OW,SH:OH,SW:OW};
+  }
+  const {g}=resolveG(w,w.series); const OH=num(g[4]),OW=num(g[5]);
   const _wt=w.wtype||'casement';
   if(_wt==='sliding'||_wt==='sliding+fixed'){
     const nSh=Math.max(1,num(w.nShutters)||2);
@@ -4776,6 +4791,14 @@ function winIncomplete(w){
     for(let i=0;i<wings.length;i++){ const r=winIncomplete(wingWithShared(w,wings[i])); if(r) return `Wing ${i+1}: ${r}`; }
     return null;
   }
+  if(wtype==='curtainwall'){
+    if(!(w.cwCols||[]).length) return 'Add at least one column';
+    if(!(w.cwRows||[]).length) return 'Add at least one row';
+    if(!w.series) return 'Series is required';
+    if(!w.width) return 'Profile width is required';
+    if(!w.cwStockLen) return 'Mullion stock length is required';
+    return null;
+  }
   const {g}=resolveG(w,w.series);
   const OH=num(g[4]), OW=num(g[5]);
   if(!OH||!OW) return 'Opening height and width are required';
@@ -4796,6 +4819,7 @@ function calcWindow(w){
   // this SAME function — see calcCornerWindow — so every existing window type (Fixed/Casement/Awning/
   // Sliding/combos) works as a wing for free, with zero duplicated pricing logic.
   if(wtype==='corner') return calcCornerWindow(w);
+  if(wtype==='curtainwall') return calcCurtainWallWindow(w);
   // sliding+fixed is still, structurally, a sliding window (track count, outer/shutter split, interlock
   // joints) — the "+fixed" only matters for the catalogue's own divider/hardware setup, not for any of
   // that. Before this, sliding+fixed fell through to the generic casement-style design-formula branch
@@ -5377,12 +5401,129 @@ function prodGroupsCorner(w){
   }
   return groups;
 }
+/* ---- Curtain Wall window: a bespoke rectangular grid of fixed glass panels divided by mullions
+   (vertical) and transoms (horizontal) — each column/row independently sized (unlike fCols/fRows on
+   an ordinary Fixed window, which always splits evenly), matching real curtain-wall shop drawings
+   where panel widths and floor heights are rarely equal. Priced as its own structural system, NOT
+   through the per-catalogue-code "ds"/design-formula engine Fixed/Casement/etc. use — there's no
+   catalogue code behind it, every curtain wall is a bespoke one-off grid (same reasoning as
+   calcCornerWindow bypassing that engine for Corner/Bay).
+   Hardware here isn't locks/handles/hinges (every panel is fixed, non-operable) — it's the structural
+   connection hardware specced directly by the user:
+     A  = L-shape corner bracket, mullion top+bottom — fixed qty 4 (the wall's 4 outer corners)
+     B  = T-shape straight-run bracket, mullion top+bottom — qty 2×(mullionCount-2) (every interior mullion)
+     C  = cleat connecting a transom's end into its mullion — qty 2×(transom segments), both ends
+     D1 = mullion splice connector (joins two stock lengths end-to-end) — qty (ceil(wall height ÷
+          orderable stock length) − 1) × mullionCount; stock length is NOT fixed (orderable in
+          12/14/16/18/19/20 ft) so it's a per-quote input (w.cwStockLen), not a hardcoded divisor
+     D2 = mullion-to-slab anchor bracket — qty mullionCount × (number of slab-flagged horizontal lines)
+   All five bracket types plus the CW Mullion/CW Transom aluminium profiles are priced through the SAME
+   per-series parts catalogue (Rates → Systems) as every other section — admin adds parts tagged with
+   section names "CW Mullion"/"CW Transom"/"Bracket A"/"Bracket B"/"Cleat C"/"Splice D1"/"Slab Anchor D2"
+   under whichever series this curtain wall uses, same silent-zero-until-configured UX as Corner Mullion
+   (a missing part just prices that line at Rs 0 instead of blocking the quote). */
+function cwCols(w){ const a=(w.cwCols||[]).map(c=>Math.max(1,num(c.w)||0)); return a.length?a:[1000]; }
+function cwRows(w){ const a=(w.cwRows||[]).map(r=>Math.max(1,num(r.h)||0)); return a.length?a:[1000]; }
+// cwSlabLines: one flag per horizontal line (rows+1 of them: top edge, each interior transom line,
+// bottom edge). Defaults (only used the first time a line appears, e.g. after Add Row): bottom edge
+// = slab (the wall usually starts off a floor slab), top edge = not, every interior line = slab (most
+// curtain walls land a transom on every floor slab) — all individually overridable by the user.
+function cwSlabLines(w){
+  const n=cwRows(w).length+1, src=w.cwSlabs||[];
+  const out=[];
+  for(let i=0;i<n;i++){ out.push(i<src.length?!!src[i]:(i===0?false:true)); }
+  return out;
+}
+function calcCurtainWallWindow(w){
+  const cols=cwCols(w), rows=cwRows(w);
+  const nCols=cols.length, nRows=rows.length, mullionCount=nCols+1, lineCount=nRows+1;
+  const widthMm=cols.reduce((a,b)=>a+b,0), heightMm=rows.reduce((a,b)=>a+b,0);
+  const OW=widthMm/FT_MM, OH=heightMm/FT_MM, area=OW*OH;
+  const series=w.series, width=w.width, finish=w.finish||'Natural', glazing=w.glazing||'Single';
+  const sec=[],hw=[];
+  const addCwSec=(label,section,lengthFt)=>{
+    if(lengthFt<=0||!series||!hasSection(series,section,null)) return;
+    const options=partsFor(series,section,width,glazing,0,null).map(p=>p.part);
+    const part=pickPart(series,section,width,(w.picks||{})[section],glazing,0,null);
+    const rate=partRate(part,finish);
+    sec.push({label,section,options,part:part?part.part:'—',width:part?part.width:'',length:+lengthFt.toFixed(2),unit:'rft',rate,amount:lengthFt*rate});
+  };
+  addCwSec('CW Mullion','CW Mullion',mullionCount*OH);
+  addCwSec('CW Transom','CW Transom',lineCount*OW);
+  const aluminium=sec.reduce((s,x)=>s+x.amount,0);
+  const addCwHw=(label,section,qty)=>{
+    qty=Math.max(0,Math.round(qty));
+    if(qty<=0||!series||!hasSection(series,section,null)) return;
+    const part=pickPart(series,section,null,(w.picks||{})[section],glazing,0,null);
+    const rate=partRate(part,finish);
+    hw.push({label,qty,rate,unit:'pc',amount:qty*rate,note:''});
+  };
+  addCwHw('Bracket A (Corner, L-shape)','Bracket A',4);
+  addCwHw('Bracket B (Straight run, T-shape)','Bracket B',2*Math.max(0,mullionCount-2));
+  addCwHw('Cleat C (Transom-to-Mullion)','Cleat C',2*nCols*lineCount);
+  const stockLenFt=Math.max(1,num(w.cwStockLen)||20);
+  const splicesPerMullion=Math.max(0,Math.ceil(OH/stockLenFt)-1);
+  addCwHw('Splice D1 (Mullion joint)','Splice D1',splicesPerMullion*mullionCount);
+  const slabLineCount=cwSlabLines(w).filter(Boolean).length;
+  addCwHw('Slab Anchor D2','Slab Anchor D2',mullionCount*slabLineCount);
+  // glass: every cell is a fixed pane, same glazing/thickness throughout this curtain wall
+  const dblG=glazing==='Double';
+  const hasGlass=dblG?(w.glassOuterThk||w.glassInnerThk):w.glassThk;
+  if(hasGlass){
+    const cellCount=nCols*nRows;
+    if(dblG){
+      const half=+(area/2).toFixed(2);
+      if(half>0){
+        hw.push({label:`Glass — ${w.glassOuter||'Clear'} ${w.glassOuterThk||''} (outer) (Fixed ×${cellCount})`,qty:half,rate:glassRate(w.glassOuter,w.glassOuterThk),unit:'Sft',amount:half*glassRate(w.glassOuter,w.glassOuterThk),note:''});
+        hw.push({label:`Glass — ${w.glassInner||'Clear'} ${w.glassInnerThk||''} (inner) (Fixed ×${cellCount})`,qty:half,rate:glassRate(w.glassInner,w.glassInnerThk),unit:'Sft',amount:half*glassRate(w.glassInner,w.glassInnerThk),note:''});
+      }
+      let perimFt=0; rows.forEach(rh=>cols.forEach(cw=>{ perimFt+=2*((cw/FT_MM)+(rh/FT_MM)); }));
+      perimFt=+perimFt.toFixed(2);
+      if(perimFt>0) hw.push({label:`Spacer — ${w.spacer||''}`,qty:perimFt,rate:spacerRate(w.spacer),unit:'rft',amount:perimFt*spacerRate(w.spacer),note:''});
+    } else {
+      const ar=+area.toFixed(2);
+      if(ar>0) hw.push({label:`Glass — ${w.glassOuter||'Clear'} ${w.glassThk||''} (Fixed ×${cellCount})`,qty:ar,rate:glassRate(w.glassOuter,w.glassThk),unit:'Sft',amount:ar*glassRate(w.glassOuter,w.glassThk),note:''});
+    }
+  }
+  // auto-apply accessories (Rates → Accessories, applyTo:'All' or 'curtainwall') — same mechanism
+  // every other window type uses for silicone/labour etc.
+  const outerPerim=2*(OH+OW);
+  Object.entries(DB.rates.accessories||{}).forEach(([name,acc])=>{
+    const at=acc.applyTo||'—', qt=(acc.qtyType||'—').trim();
+    if(at==='—'||qt==='—'||qt==='') return;
+    if(at!=='All' && at.toLowerCase()!=='curtainwall') return;
+    const q=qt==='per Sft'?area:qt==='per Rft perim'?outerPerim:qt==='× 1 pc'?1:0;
+    if(q>0){ const rate=num(acc.rate); hw.push({label:name,qty:q,rate,unit:acc.unit||'pc',amount:q*rate,note:''}); }
+  });
+  const hardware=hw.reduce((s,x)=>s+x.amount,0);
+  const alDiscPct=num(w.alDiscount)||0;
+  const alDiscAmt=aluminium*(alDiscPct/100);
+  const aluminiumAfterDisc=aluminium-alDiscAmt;
+  const subtotal=aluminiumAfterDisc+hardware, profitPct=num(w.profit);
+  const withProfit=subtotal*(1+profitPct/100), qty=num(w.qty)||1;
+  return {wtype:'curtainwall',OH,OW,SH:OH,SW:OW,area,sec,hw,aluminium,alDiscPct,alDiscAmt,aluminiumAfterDisc,hardware,subtotal,profitPct,withProfit,qty,
+    lineTotal:withProfit*qty, perSqft:area?withProfit/area:0};
+}
+function prodGroupsCurtainWall(w){
+  const cols=cwCols(w), rows=cwRows(w);
+  const nCols=cols.length, nRows=rows.length, mullionCount=nCols+1, lineCount=nRows+1;
+  const qty=num(w.qty)||1, series=w.series, width=w.width, glazing=w.glazing||'Single';
+  const groups=[];
+  const g=(name,part,pieces)=>{ const pf=pieces.filter(p=>p.len>0&&p.cnt>0); if(pf.length) groups.push({name,part,pieces:pf}); };
+  const pickFor=(sec)=>pickPart(series,sec,width,(w.picks||{})[sec],glazing,0,null);
+  const partOf=(sec)=>{ const p=pickFor(sec); return p?p.part+(p.width?(' '+p.width):''):''; };
+  const heightMm=rows.reduce((a,b)=>a+b,0), widthMm=cols.reduce((a,b)=>a+b,0);
+  if(series&&hasSection(series,'CW Mullion',null)) g('CW Mullion',partOf('CW Mullion'),[{len:Math.ceil(heightMm),cnt:mullionCount*qty}]);
+  if(series&&hasSection(series,'CW Transom',null)) g('CW Transom',partOf('CW Transom'),[{len:Math.ceil(widthMm),cnt:lineCount*qty}]);
+  return groups;
+}
 function prodGroups(w){
   // Same freeze as calcWindow — a finalized quote's cut list is locked at finalization time, so a
   // later edit to a profile/part in Rates (even a genuine bug fix) can't silently change the cut
   // plan of a quotation that's already gone to production.
   if(w._frozen && w._frozen.prod) return w._frozen.prod;
   if((w.wtype||'casement')==='corner') return prodGroupsCorner(w);
+  if((w.wtype||'casement')==='curtainwall') return prodGroupsCurtainWall(w);
   const qty=num(w.qty)||1, rup=x=>Math.ceil(x), groups=[], series=w.series;
   const g=(name,part,pieces)=>{ const pf=pieces.filter(p=>p.len>0&&p.cnt>0); if(pf.length) groups.push({name,part,pieces:pf}); };
   // Per-piece production labels (cut-list tagging): each physical piece of a section gets its own
@@ -5619,6 +5760,28 @@ function glassPiecesOf(w){
       glassPiecesOf({...wingWithShared(w,wing),qty:1,_frozen:null}).forEach(gp=>{
         out.push({...gp,label:`Wing ${wi+1} — ${gp.label}`});
       });
+    });
+    return out;
+  }
+  if(wtype==='curtainwall'){
+    // Group identical-size panels into one cut-list line (units=count), same spirit as every other
+    // type's per-piece split — real glass fabrication needs each distinct pane size, not one lumped area.
+    const qty=num(w.qty)||1, cols=cwCols(w), rows=cwRows(w), dbl=w.glazing==='Double', panesPer=dbl?2:1;
+    const sizeMap=new Map();
+    rows.forEach(rh=>cols.forEach(cw=>{
+      const k=(cw/FT_MM).toFixed(4)+'x'+(rh/FT_MM).toFixed(4);
+      sizeMap.set(k,(sizeMap.get(k)||0)+1);
+    }));
+    const out=[];
+    sizeMap.forEach((cnt,k)=>{
+      const [wFt,hFt]=k.split('x').map(Number), unitsTotal=cnt*qty;
+      const areaSftPer=+(wFt*hFt*panesPer*cnt).toFixed(2);
+      out.push({role:'Fixed',label:`Panel ${wFt.toFixed(2)}×${hFt.toFixed(2)} ft ×${cnt}`,glazing:w.glazing||'Single',unitThk:dbl?unitThk(w):null,
+        outer:w.glassOuter||'Clear',outerThk:dbl?(w.glassOuterThk||''):(w.glassThk||''),
+        inner:dbl?(w.glassInner||'Clear'):null,innerThk:dbl?(w.glassInnerThk||''):null,spacer:w.spacer||'',
+        paneW:wFt,paneH:hFt,units:unitsTotal,panes:unitsTotal*panesPer,
+        areaSft:+(areaSftPer*qty).toFixed(2),areaSftPer,
+        spacerRft:dbl?+(2*(wFt+hFt)*unitsTotal).toFixed(2):0});
     });
     return out;
   }
@@ -6089,7 +6252,7 @@ function renderBOM(){
 function renderWindows(){
   const q=curr();
   document.getElementById('subview').innerHTML=`
-   ${QRO?'':` <div class="row no-print" style="justify-content:flex-end;margin-bottom:12px"><button class="sm" onclick="openCataloguePicker()">+ From catalogue</button><button class="green sm" onclick="addWindow()">+ Blank window</button></div>`}
+   ${QRO?'':` <div class="row no-print" style="justify-content:flex-end;margin-bottom:12px"><button class="sm" onclick="openCataloguePicker()">+ From catalogue</button><button class="green sm" onclick="addWindow()">+ Blank window</button><button class="sm" onclick="addCurtainWallWindow()">+ Curtain Wall</button></div>`}
    <div id="winList">${(q.windows||[]).map((w,i)=>winRowHTML(w,i)).join('')||'<div class="empty"><div class="big">🪟</div>No windows yet.</div>'}</div>
    <div class="card" style="margin-top:16px"><div class="bd row" style="justify-content:space-between;align-items:center">
      <div><span class="muted">Quotation total (${(q.windows||[]).length} line items)</span>
@@ -6098,6 +6261,7 @@ function renderWindows(){
 }
 function winRowHTML(w,i){
   if((w.wtype||'casement')==='corner') return winRowHTMLCorner(w,i);
+  if((w.wtype||'casement')==='curtainwall') return winRowHTMLCurtainWall(w,i);
   const r=calcWindow(w), cat=DB.rates.catalogue.find(c=>c.code===w.code);
   const img=catImg(w&&w.code||'',cat)?`<img src="${catImg(w&&w.code||'',cat)}">`:`<div style="width:44px;height:44px;background:var(--panel2);border-radius:8px;display:flex;align-items:center;justify-content:center">🪟</div>`;
   return `<div class="winrow ${w._open?'open':''}" id="wr_${w.id}">
@@ -6265,6 +6429,107 @@ function winRowHTMLCorner(w,i){
       <div class="right"><div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div></div>
       ${(QRO||QPO)?'':` <button class="ghost sm danger no-print" onclick="event.stopPropagation();delWindow('${w.id}')">&#x2715;</button>`}</div>
     <div class="wb">${cornerBodyHTML(w)}</div></div>`;
+}
+function winRowHTMLCurtainWall(w,i){
+  const r=calcWindow(w);
+  const img=`<div style="width:44px;height:44px;background:var(--panel2);border-radius:8px;display:flex;align-items:center;justify-content:center">⟦⟧</div>`;
+  return `<div class="winrow ${w._open?'open':''}" id="wr_${w.id}">
+    <div class="wh" onclick="toggleWin('${w.id}')">${img}
+      <div style="flex:1"><b>${String(i+1).padStart(2,'0')} · ${esc(w.name||'Curtain Wall window')}</b>
+        <div class="muted" style="font-size:12px">Curtain Wall · ${esc(w.series||'—')} · ${cwCols(w).length}×${cwRows(w).length} grid · Qty ${num(w.qty)||1}</div></div>
+      <div class="right"><div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div></div>
+      ${(QRO||QPO)?'':` <button class="ghost sm danger no-print" onclick="event.stopPropagation();delWindow('${w.id}')">&#x2715;</button>`}</div>
+    <div class="wb">${cwBodyHTML(w)}</div></div>`;
+}
+// ---- Curtain Wall grid editors: columns/rows are arrays, so unlike every other field they can't go
+// through the generic upd(id,el) data-k setter (that handles one scalar key, not add/remove/reindex
+// of a list) — these mutate the array directly, then do the same save+recompute+re-render upd() does.
+function cwRefresh(id){
+  const q=curr(); if(!q) return; save(); cloudSaveQuote(q);
+  const w=findWinObj(id), r=calcWindow(w), wr=document.getElementById('wr_'+id);
+  if(!wr) return;
+  const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`;
+  const sub=wr.querySelector('.wh .muted'); if(sub) sub.textContent=`Curtain Wall · ${esc(w.series||'—')} · ${cwCols(w).length}×${cwRows(w).length} grid · Qty ${num(w.qty)||1}`;
+  wr.querySelector('.wb').innerHTML=cwBodyHTML(w);
+}
+function cwAddCol(id){ const w=findWinObj(id); w.cwCols=w.cwCols||[]; w.cwCols.push({w:1000}); cwRefresh(id); }
+function cwDelCol(id,idx){ const w=findWinObj(id); if((w.cwCols||[]).length<=1) return; w.cwCols.splice(idx,1); w.picks={}; cwRefresh(id); }
+function cwSetCol(id,idx,val){ const w=findWinObj(id); w.cwCols=w.cwCols||[]; w.cwCols[idx]=w.cwCols[idx]||{}; w.cwCols[idx].w=num(val)||0; save(); cloudSaveQuote(curr()); const r=calcWindow(w),wr=document.getElementById('wr_'+id); if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); } }
+function cwAddRow(id){ const w=findWinObj(id); w.cwRows=w.cwRows||[]; w.cwRows.push({h:1000}); cwRefresh(id); }
+function cwDelRow(id,idx){ const w=findWinObj(id); if((w.cwRows||[]).length<=1) return; w.cwRows.splice(idx,1); w.picks={}; if(w.cwSlabs) w.cwSlabs.splice(idx,1); cwRefresh(id); }
+function cwSetRow(id,idx,val){ const w=findWinObj(id); w.cwRows=w.cwRows||[]; w.cwRows[idx]=w.cwRows[idx]||{}; w.cwRows[idx].h=num(val)||0; save(); cloudSaveQuote(curr()); const r=calcWindow(w),wr=document.getElementById('wr_'+id); if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); } }
+function cwSetSlab(id,lineIdx,checked){ const w=findWinObj(id); const n=cwRows(w).length+1; w.cwSlabs=cwSlabLines(w); w.cwSlabs[lineIdx]=!!checked; cwRefresh(id); }
+function cwSetSlabHt(id,lineIdx,val){ const w=findWinObj(id); w.cwSlabHt=w.cwSlabHt||{}; w.cwSlabHt[lineIdx]=num(val)||''; save(); cloudSaveQuote(curr()); }
+function cwBodyHTML(w){
+  const r=calcWindow(w), fin=!!(curr()&&curr().status==='final');
+  const bind=`oninput="upd('${w.id}',this)" onchange="upd('${w.id}',this)"`;
+  const cols=w.cwCols&&w.cwCols.length?w.cwCols:[{w:1000}];
+  const rows=w.cwRows&&w.cwRows.length?w.cwRows:[{h:1000}];
+  const slabs=cwSlabLines(w);
+  const isDouble=(w.glazing==='Double');
+  const seriesList=seriesFor('curtainwall',w.thermal||'NO'), widths=widthsFor(w.series);
+  const noRate=w.series && !hasRates(w.series);
+  const stockLens=[12,14,16,18,19,20];
+  return `
+   <div class="f4" style="margin-top:14px">
+     <div class="field"><label>Window name / location</label><input data-k="name" value="${esc(w.name||'')}" ${bind} placeholder="e.g. Curtain Wall — Main lobby facade"></div>
+     <div class="field"><label>Category</label><input value="Curtain Wall" disabled></div>
+     <div class="field"><label>Thermal insulation</label><select data-k="thermal" ${bind}>${opt(['NO','YES'],w.thermal||'NO')}</select></div>
+     <div class="field"><label>Quantity</label><input data-k="qty" type="number" step="1" min="1" value="${num(w.qty)||1}" ${bind}></div>
+   </div>
+   <div class="f4">
+     <div class="field"><label>Series</label><select data-k="series" ${bind}>${optBlank(seriesList,w.series)}</select></div>
+     <div class="field"><label>Profile width</label><select data-k="width" ${bind}>${optBlank(widths,w.width)}</select></div>
+     <div class="field"><label>Finish</label><select data-k="finish" ${bind}>${opt(SEED.finishes,w.finish||'Natural')}</select></div>
+     <div class="field"><label>Mullion stock length</label><select data-k="cwStockLen" ${bind}>${optBlank(stockLens,w.cwStockLen)}</select></div>
+   </div>
+   ${noRate?`<div class="chip a" style="margin-bottom:10px">⚠ ${esc(w.series)} has no profile rates — aluminium/brackets will price as Rs 0. Add rates for this series (CW Mullion/CW Transom/Bracket A/Bracket B/Cleat C/Splice D1/Slab Anchor D2) in the Rates screen.</div>`:''}
+   <div class="f4">
+     <div class="field"><label>Al. Discount %</label><input data-k="alDiscount" type="number" min="0" max="100" step="0.5" value="${w.alDiscount||0}" ${bind}></div>
+     <div class="field"><label>Glazing</label><select data-k="glazing" ${bind}>${opt(IL.glazing,w.glazing||'Single')}</select></div>
+     ${isDouble?`
+     <div class="field"><label>Spacer</label><select data-k="spacer" ${bind}>${opt(spacerChoices(),w.spacer||'')}</select></div>
+     <div class="field"><label>Outer pane</label><select data-k="glassOuter" ${bind}>${opt(glassChoices(w.glazing),w.glassOuter||'Clear')}</select></div>`:`
+     <div class="field"><label>Glass thickness</label><input data-k="glassThk" value="${esc(w.glassThk||'')}" ${bind} placeholder="e.g. 6mm"></div>
+     <div class="field"><label>Glass type</label><select data-k="glassOuter" ${bind}>${opt(glassChoices(w.glazing),w.glassOuter||'Clear')}</select></div>
+     <div class="field"><label>Profit %</label><input data-k="profit" type="number" step="0.5" value="${num(w.profit)||0}" ${bind}></div>`}
+   </div>
+   ${isDouble?`<div class="f4" style="margin-top:-4px">
+     <div class="field"><label>Outer thickness</label><input data-k="glassOuterThk" value="${esc(w.glassOuterThk||'')}" ${bind} placeholder="e.g. 6mm"></div>
+     <div class="field"><label>Inner pane</label><select data-k="glassInner" ${bind}>${opt(glassChoices(w.glazing),w.glassInner||'Clear')}</select></div>
+     <div class="field"><label>Inner thickness</label><input data-k="glassInnerThk" value="${esc(w.glassInnerThk||'')}" ${bind} placeholder="e.g. 6mm"></div>
+     <div class="field"><label>Profit %</label><input data-k="profit" type="number" step="0.5" value="${num(w.profit)||0}" ${bind}></div>
+   </div>`:''}
+   <div class="card" style="margin-top:14px"><div class="hd"><b>Module grid</b><span class="muted" style="font-size:12px">${cols.length} column${cols.length>1?'s':''} × ${rows.length} row${rows.length>1?'s':''} · ${(cols.reduce((a,c)=>a+(num(c.w)||0),0))}mm × ${(rows.reduce((a,rr)=>a+(num(rr.h)||0),0))}mm</span></div>
+    <div class="bd" style="padding:12px 16px">
+      <div style="margin-bottom:10px"><b style="font-size:12.5px">Columns (left → right, mm)</b></div>
+      <div class="row" style="flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        ${cols.map((c,ci)=>`<div style="display:flex;align-items:center;gap:4px"><span class="muted" style="font-size:11px">C${ci+1}</span><input type="number" min="1" value="${num(c.w)||0}" style="width:80px" onchange="cwSetCol('${w.id}',${ci},this.value)"> mm
+          ${fin?'':`<button class="ghost sm danger" onclick="cwDelCol('${w.id}',${ci})" ${cols.length<=1?'disabled':''}>&#x2715;</button>`}</div>`).join('')}
+        ${fin?'':`<button class="sm" onclick="cwAddCol('${w.id}')">+ Column</button>`}
+      </div>
+      <div style="margin-bottom:10px"><b style="font-size:12.5px">Rows (top → bottom, mm)</b></div>
+      <div class="row" style="flex-wrap:wrap;gap:8px;margin-bottom:14px">
+        ${rows.map((rr,ri)=>`<div style="display:flex;align-items:center;gap:4px"><span class="muted" style="font-size:11px">R${ri+1}</span><input type="number" min="1" value="${num(rr.h)||0}" style="width:80px" onchange="cwSetRow('${w.id}',${ri},this.value)"> mm
+          ${fin?'':`<button class="ghost sm danger" onclick="cwDelRow('${w.id}',${ri})" ${rows.length<=1?'disabled':''}>&#x2715;</button>`}</div>`).join('')}
+        ${fin?'':`<button class="sm" onclick="cwAddRow('${w.id}')">+ Row</button>`}
+      </div>
+      <div style="margin-bottom:6px"><b style="font-size:12.5px">Slab lines</b> <span class="muted" style="font-size:11.5px">— flag every horizontal line (head, each interior transom, sill) that lands on a floor slab. Drives the D2 anchor-bracket count; unflagged lines are still priced as CW Transom, just without a slab anchor.</span></div>
+      <div class="row" style="flex-wrap:wrap;gap:10px">
+        ${slabs.map((s,li)=>`<div class="field" style="min-width:160px"><label><input type="checkbox" ${s?'checked':''} onchange="cwSetSlab('${w.id}',${li},this.checked)" style="width:auto;margin-right:6px">${li===0?'Head (top edge)':(li===slabs.length-1?'Sill (bottom edge)':'Transom line '+li)}</label>
+          ${s?`<input type="number" min="0" placeholder="Slab-to-slab height (mm)" value="${((w.cwSlabHt||{})[li])||''}" onchange="cwSetSlabHt('${w.id}',${li},this.value)" style="margin-top:4px">`:''}</div>`).join('')}
+      </div>
+    </div></div>
+   <div class="bd-wrap">${breakdownHTML(r,w.id)}</div>`;
+}
+function addCurtainWallWindow(){
+  const q=curr();
+  const series=(seriesFor('curtainwall','NO')[0]||'');
+  const w={id:uid(),code:'',name:'',category:'Curtain Wall',wtype:'curtainwall',qty:1,profit:20,alDiscount:0,
+    thermal:'NO',series,width:widthsFor(series)[0]||'',finish:'Natural',cwStockLen:20,
+    glazing:'Single',glassThk:'',glassOuter:'Clear',glassInner:'Clear',glassOuterThk:'',glassInnerThk:'',spacer:(SEED.spacers[0]||{}).size||'',
+    cwCols:[{w:1000}],cwRows:[{h:1000}],cwSlabs:[false,true],cwSlabHt:{},_open:true};
+  q.windows.push(w); save(); cloudSaveQuote(q); renderWindows();
 }
 function opt(list,cur){ return list.map(x=>`<option ${String(cur)===String(x)?'selected':''}>${esc(x)}</option>`).join(''); }
 function optBlank(list,cur){ return `<option value="">—</option>`+list.map(x=>`<option ${String(cur)===String(x)?'selected':''}>${esc(x)}</option>`).join(''); }
@@ -6578,8 +6843,9 @@ function upd(id,el){
   // type, so the series/lockType/handle/hinge cascades below don't apply to it directly; when its
   // shared Thermal changes, cascade down to each wing's own series (filtered by that wing's own type).
   const isCornerParent=w.wtype==='corner';
+  const isCurtainWall=w.wtype==='curtainwall';
   // cascade resets
-  if(k==='category' && !isCornerParent){ w.wtype=typeFor(w.value=el.value); if(w.wtype==='sliding')w.thermal='NO';
+  if(k==='category' && !isCornerParent && !isCurtainWall){ w.wtype=typeFor(w.value=el.value); if(w.wtype==='sliding')w.thermal='NO';
     const sl=seriesFor(w.wtype,w.thermal); if(!sl.includes(w.series)) w.series=sl[0]||''; w.lockType=(lockTypesFor(w.wtype)||[])[0]||''; w.handleBrand='';w.handle='';w.hinge='';
     if(!hingesFor(w.series,w.thermal||'NO',w.wtype).includes(w.hinge))w.hinge=''; }
   if(k==='thermal'){
@@ -6615,11 +6881,13 @@ function upd(id,el){
   const sub=wr.querySelector('.wh .muted');
   if(sub){
     if(isCornerParent) sub.textContent=`Corner/Bay · ${(w.wings||[]).map(wg=>wg.series).filter(Boolean).join(' + ')||'—'} · ${dimStr(w)} · Qty ${num(w.qty)||1}`;
+    else if(isCurtainWall) sub.textContent=`Curtain Wall · ${w.series||'—'} · ${cwCols(w).length}×${cwRows(w).length} grid · Qty ${num(w.qty)||1}`;
     else if(parent) sub.textContent=dimStr(w);
     else sub.textContent=`${w.category||''} · ${w.series||'—'} · ${w.finish||''} · ${dimStr(w)} · Qty ${num(w.qty)||1}`;
   }
   if(structural){
     if(isCornerParent) wr.querySelector('.wb').innerHTML=cornerBodyHTML(w);
+    else if(isCurtainWall) wr.querySelector('.wb').innerHTML=cwBodyHTML(w);
     else if(parent) wr.querySelector('.wb').innerHTML=wingCardBodyHTML(parent,w);
     else wr.querySelector('.wb').innerHTML=winFormHTML(w,r);
   } else { const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); }
