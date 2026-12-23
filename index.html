@@ -4039,7 +4039,9 @@ const num=v=>{const n=parseFloat(v);return isNaN(n)?0:n;};
 const uid=()=>'w'+Math.random().toString(36).slice(2,9)+Date.now().toString(36).slice(-3);
 const FT_MM=304.8;
 const toMm=ft=>Math.round(num(ft)*304.8);
-function dimStr(w){const d=dimsOf(w);return `${toMm(d.OH)}×${toMm(d.OW)}mm`;}
+function dimStr(w){
+  if((w.wtype||'casement')==='corner'){ const wings=w.wings||[]; return wings.length?`${wings.length}-wing · ${toMm(Math.max(...wings.map(wg=>dimsOf(wg).OH)))}mm ht`:'No wings yet'; }
+  const d=dimsOf(w);return `${toMm(d.OH)}×${toMm(d.OW)}mm`;}
 
 /* ---------- Dimension unit entry (mm / inch / ft-inch) ----------
    Internal storage of every window dimension (w.dim[n]) stays decimal FEET,
@@ -4750,6 +4752,12 @@ function isUrban(s){ return s==='URBAN'||s==='URBAN_PLUS'; }
 function winIncomplete(w){
   // Returns a reason string if the window is missing required fields, otherwise null
   const wtype=w.wtype||'casement';
+  if(wtype==='corner'){
+    const wings=w.wings||[];
+    if(!wings.length) return 'Add at least one wing';
+    for(let i=0;i<wings.length;i++){ const r=winIncomplete(wings[i]); if(r) return `Wing ${i+1}: ${r}`; }
+    return null;
+  }
   const {g}=resolveG(w,w.series);
   const OH=num(g[4]), OW=num(g[5]);
   if(!OH||!OW) return 'Opening height and width are required';
@@ -4765,6 +4773,11 @@ function calcWindow(w){
   // revision (createRevision), which strips _frozen and starts fresh from current rates.
   if(w._frozen && w._frozen.calc) return w._frozen.calc;
   const wtype=w.wtype||'casement';
+  // Corner/Bay window: not a single rectangle but N independently-typed "wings" meeting at joints
+  // (90° fixed-corner or any custom angle, e.g. a bay window). Each wing is priced by recursing into
+  // this SAME function — see calcCornerWindow — so every existing window type (Fixed/Casement/Awning/
+  // Sliding/combos) works as a wing for free, with zero duplicated pricing logic.
+  if(wtype==='corner') return calcCornerWindow(w);
   // sliding+fixed is still, structurally, a sliding window (track count, outer/shutter split, interlock
   // joints) — the "+fixed" only matters for the catalogue's own divider/hardware setup, not for any of
   // that. Before this, sliding+fixed fell through to the generic casement-style design-formula branch
@@ -5196,6 +5209,46 @@ const hardware=hw.reduce((s,x)=>s+x.amount,0);
   return {wtype,OH,OW,SH,SW,area,sec,hw,aluminium,alDiscPct,alDiscAmt,aluminiumAfterDisc,hardware,subtotal,profitPct,withProfit,qty,
     lineTotal:withProfit*qty, perSqft:area?withProfit/area:0};
 }
+// Corner/Bay window: w.wings[] is an array of ordinary window objects (any mix of Fixed/Casement/
+// Awning/Sliding/combo), w.jointAngles[] (length wings.length-1) holds the plan angle at each joint
+// between wing i and wing i+1 (90 for a square corner, any other value for a bay). Each wing is priced
+// by recursing into calcWindow with qty forced to 1 (so sec/hw amounts come back as PER-UNIT values,
+// matching every other window type's convention — see breakdownHTML's r.qty multiplication), then the
+// corner's own qty/profit/discount are applied once over the combined total. One Rates-configurable
+// "Corner Mullion" section prices the post at each joint (per the user's choice: one fixed
+// construction, not yet a configurable butt/full-blind UI) — it silently contributes Rs 0 until the
+// admin adds a "Corner Mullion" part for a series in Rates → Systems, same as any other section type.
+function calcCornerWindow(w){
+  const wings=(w.wings||[]).filter(wg=>(wg.wtype||'casement')!=='corner'); // guard: no nested corners
+  const sec=[],hw=[]; let aluminium=0,hardware=0;
+  wings.forEach((wing,wi)=>{
+    const wc=calcWindow({...wing,qty:1,profit:0,alDiscount:0,_frozen:null});
+    aluminium+=wc.aluminium; hardware+=wc.hardware;
+    const tag=`Wing ${wi+1} (${wing.wtype||'casement'})`;
+    wc.sec.forEach(s=>sec.push({...s,label:`${tag} — ${s.label}`}));
+    wc.hw.forEach(h=>hw.push({...h,label:`${tag} — ${h.label}`}));
+  });
+  const joints=Math.max(0,wings.length-1);
+  for(let i=0;i<joints;i++){
+    const a=wings[i],b=wings[i+1],series=a.series;
+    if(!series||!hasSection(series,'Corner Mullion',null)) continue;
+    const lenFt=Math.max(dimsOf(a).OH,dimsOf(b).OH);
+    if(lenFt<=0) continue;
+    const options=partsFor(series,'Corner Mullion',a.width,'Single',0,null).map(p=>p.part);
+    const part=pickPart(series,'Corner Mullion',a.width,(a.picks||{})['Corner Mullion'],'Single',0,null);
+    const rate=partRate(part,a.finish||'Natural');
+    sec.push({label:`Corner Mullion (Joint ${i+1})`,section:'Corner Mullion',options,part:part?part.part:'—',width:part?part.width:'',length:+lenFt.toFixed(2),unit:'rft',rate,amount:lenFt*rate});
+    aluminium+=lenFt*rate;
+  }
+  const alDiscPct=num(w.alDiscount)||0, alDiscAmt=aluminium*(alDiscPct/100), aluminiumAfterDisc=aluminium-alDiscAmt;
+  const subtotal=aluminiumAfterDisc+hardware, profitPct=num(w.profit);
+  const withProfit=subtotal*(1+profitPct/100), qty=num(w.qty)||1;
+  const OH=wings.length?Math.max(...wings.map(wg=>dimsOf(wg).OH)):0;
+  const OW=wings.reduce((s,wg)=>s+dimsOf(wg).OW,0);
+  const area=OH*OW;
+  return {wtype:'corner',OH,OW,SH:OH,SW:OW,area,sec,hw,aluminium,alDiscPct,alDiscAmt,aluminiumAfterDisc,hardware,subtotal,profitPct,withProfit,qty,
+    lineTotal:withProfit*qty, perSqft:area?withProfit/area:0};
+}
 function quoteTotal(q){ return (q.windows||[]).reduce((s,w)=>s+calcWindow(w).lineTotal,0); }
 
 /* ============================ PRODUCTION / WASTAGE ENGINE ============================
@@ -5234,11 +5287,40 @@ function bestBar(pieces,series,forcedFt){
   if(!best){ const ft=stock[stock.length-1],barMm=ft*FT_MM,bars=Math.ceil(total/barMm); best={ft,barMm,bars,waste:(bars*barMm-total)/(bars*barMm)}; }
   return {...best,total};
 }
+// Corner/Bay window cut list: concatenate each wing's own prodGroups() (tagged "W{wing#}." on every
+// piece tag so the floor can tell which wing a piece belongs to), plus one Corner Mullion piece per
+// joint. Each returned group carries its own `series` (the wing's, or the left-hand wing's for a
+// mullion) since a corner window's wings can legitimately be different series — calcCutPlan pools by
+// gr.series (falling back to w.series for every ordinary, non-corner window, unchanged).
+function prodGroupsCorner(w){
+  const wings=(w.wings||[]).filter(wg=>(wg.wtype||'casement')!=='corner');
+  const groups=[];
+  wings.forEach((wing,wi)=>{
+    prodGroups({...wing,qty:1,_frozen:null}).forEach(gr=>{
+      groups.push({name:`Wing ${wi+1} — ${gr.name}`,part:gr.part,series:wing.series,
+        pieces:gr.pieces.map(p=>({...p,tags:(p.tags||[]).map(t=>`W${wi+1}.${t}`)}))});
+    });
+  });
+  const joints=Math.max(0,wings.length-1);
+  for(let i=0;i<joints;i++){
+    const a=wings[i],b=wings[i+1],series=a.series;
+    if(!series||!hasSection(series,'Corner Mullion',null)) continue;
+    const lenFt=Math.max(dimsOf(a).OH,dimsOf(b).OH);
+    if(lenFt<=0) continue;
+    const part=pickPart(series,'Corner Mullion',a.width,(a.picks||{})['Corner Mullion'],'Single',0,null);
+    const ded=part?num(part.cutDedH??part.cutDed??0):0;
+    const lenMm=Math.ceil(lenFt*FT_MM)+ded;
+    const partName=part?part.part+(part.width?(' '+part.width):''):'';
+    if(lenMm>0) groups.push({name:'Corner Mullion',part:partName,series,pieces:[{len:lenMm,cnt:1,tags:[`CM${i+1}`]}]});
+  }
+  return groups;
+}
 function prodGroups(w){
   // Same freeze as calcWindow — a finalized quote's cut list is locked at finalization time, so a
   // later edit to a profile/part in Rates (even a genuine bug fix) can't silently change the cut
   // plan of a quotation that's already gone to production.
   if(w._frozen && w._frozen.prod) return w._frozen.prod;
+  if((w.wtype||'casement')==='corner') return prodGroupsCorner(w);
   const qty=num(w.qty)||1, rup=x=>Math.ceil(x), groups=[], series=w.series;
   const g=(name,part,pieces)=>{ const pf=pieces.filter(p=>p.len>0&&p.cnt>0); if(pf.length) groups.push({name,part,pieces:pf}); };
   // Per-piece production labels (cut-list tagging): each physical piece of a section gets its own
@@ -5397,6 +5479,18 @@ function glassLabel(w){
   const t=w.glassThk||''; return t?`${t} Tempered ${w.glassOuter||'Clear'}`:'—'; }
 function glassOf(w){
   if(w._frozen && w._frozen.glass) return w._frozen.glass; // same freeze — see calcWindow
+  if((w.wtype||'casement')==='corner'){
+    // Lightweight lumped summary for any caller still expecting the old single-glassOf shape
+    // (e.g. a legacy list total) — real per-piece glass detail for cutting/BOM comes from
+    // glassPiecesOf's own corner branch below, not from here.
+    const wings=(w.wings||[]).filter(wg=>(wg.wtype||'casement')!=='corner');
+    const qty=num(w.qty)||1;
+    const sums=wings.map(wg=>glassOf({...wg,qty:1,_frozen:null}));
+    const areaSftPer=+sums.reduce((s,g)=>s+(g.areaSftPer||0),0).toFixed(2);
+    const units=sums.reduce((s,g)=>s+(g.units||0),0);
+    return {label:'Corner/Bay window',glazing:w.glazing||'Single',unitThk:null,outer:'',outerThk:'',inner:null,innerThk:null,spacer:'',
+      paneW:0,paneH:0,units,panes:units,areaSft:areaSftPer*qty,areaSftPer,spacerRft:0};
+  }
   const _d=dimsOf(w),SH=_d.SH,SW=_d.SW,OH=_d.OH,OW=_d.OW,qty=num(w.qty)||1;
   const wtype=w.wtype||'casement';
   const dbl=w.glazing==='Double', panesPer=dbl?2:1;
@@ -5454,6 +5548,18 @@ function glassOf(w){
    returns the old single lumped Shutter-sized entry via glassOf(), exactly as before. */
 function glassPiecesOf(w){
   const wtype=w.wtype||'casement';
+  if(wtype==='corner'){
+    // Concatenate each wing's own glass pieces (tagged by wing number) — reuses every existing
+    // Fixed/Casement/Awning/Sliding/combo split exactly as-is, one wing at a time.
+    const wings=(w.wings||[]).filter(wg=>(wg.wtype||'casement')!=='corner');
+    const out=[];
+    wings.forEach((wing,wi)=>{
+      glassPiecesOf({...wing,qty:1,_frozen:null}).forEach(gp=>{
+        out.push({...gp,label:`Wing ${wi+1} — ${gp.label}`});
+      });
+    });
+    return out;
+  }
   const qty=num(w.qty)||1;
   const dbl=w.glazing==='Double', panesPer=dbl?2:1;
   const isSplit=wtype==='casement+fixed'||wtype==='awning+fixed';
@@ -5544,8 +5650,12 @@ function calcCutPlan(q){
     const winName=w.name||w.code||'Window';
     const label=`${String(wi+1).padStart(2,'0')} · ${winName}`;
     prodGroups(w).forEach(gr=>{
-      const key=w.series+'|'+gr.part;
-      if(!pool[key]) pool[key]={series:w.series,profile:gr.part,sectionName:gr.name,items:[]};
+      // gr.series lets a corner/bay window's wings (each potentially a different series) pool
+      // correctly with ordinary windows of that same series elsewhere in the quote; every other
+      // window type leaves gr.series unset and falls back to its own w.series, unchanged.
+      const series=gr.series||w.series;
+      const key=series+'|'+gr.part;
+      if(!pool[key]) pool[key]={series,profile:gr.part,sectionName:gr.name,items:[]};
       // p.tags (set by prodGroups' gT/g-with-tags) gives each physical unit of this {len,cnt} entry its
       // own production-floor instance label (e.g. "H1","S2W1"); pieces without tags (catalogue-grid
       // Divider/Bidding overrides, generic custom-formula sections) fall back to the plain window label.
@@ -5917,7 +6027,7 @@ function renderBOM(){
 function renderWindows(){
   const q=curr();
   document.getElementById('subview').innerHTML=`
-   ${QRO?'':` <div class="row no-print" style="justify-content:flex-end;margin-bottom:12px"><button class="sm" onclick="openCataloguePicker()">+ From catalogue</button><button class="green sm" onclick="addWindow()">+ Blank window</button></div>`}
+   ${QRO?'':` <div class="row no-print" style="justify-content:flex-end;margin-bottom:12px"><button class="sm" onclick="openCataloguePicker()">+ From catalogue</button><button class="green sm" onclick="addWindow()">+ Blank window</button><button class="sm" onclick="addCornerWindow()">+ Corner / Bay window</button></div>`}
    <div id="winList">${(q.windows||[]).map((w,i)=>winRowHTML(w,i)).join('')||'<div class="empty"><div class="big">🪟</div>No windows yet.</div>'}</div>
    <div class="card" style="margin-top:16px"><div class="bd row" style="justify-content:space-between;align-items:center">
      <div><span class="muted">Quotation total (${(q.windows||[]).length} line items)</span>
@@ -5925,6 +6035,7 @@ function renderWindows(){
      ${QRO?'':`<button onclick="saveMeta();toast('Saved')">Save quotation</button>`}</div></div>`;
 }
 function winRowHTML(w,i){
+  if((w.wtype||'casement')==='corner') return winRowHTMLCorner(w,i);
   const r=calcWindow(w), cat=DB.rates.catalogue.find(c=>c.code===w.code);
   const img=catImg(w&&w.code||'',cat)?`<img src="${catImg(w&&w.code||'',cat)}">`:`<div style="width:44px;height:44px;background:var(--panel2);border-radius:8px;display:flex;align-items:center;justify-content:center">🪟</div>`;
   return `<div class="winrow ${w._open?'open':''}" id="wr_${w.id}">
@@ -5934,6 +6045,49 @@ function winRowHTML(w,i){
       <div class="right"><div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div></div>
       ${(QRO||QPO)?'':` <button class="ghost sm danger no-print" onclick="event.stopPropagation();delWindow('${w.id}')">&#x2715;</button>`}</div>
     <div class="wb">${winFormHTML(w,r)}</div></div>`;
+}
+// wingRowHTML(): identical card markup to winRowHTML, but for a WING nested inside a corner/bay
+// window — reuses winFormHTML(w,r)/calcWindow(w) exactly as-is (a wing IS a full window-shaped
+// object), just with its own remove button wired to delWing() instead of delWindow().
+function wingRowHTML(parentId,w,wi){
+  const r=calcWindow(w), cat=DB.rates.catalogue.find(c=>c.code===w.code);
+  const fin=!!(curr()&&curr().status==='final');
+  return `<div class="winrow ${w._open?'open':''}" id="wr_${w.id}" style="margin-left:14px;border-left:3px solid var(--bd)">
+    <div class="wh" onclick="toggleWin('${w.id}')">
+      <div style="flex:1"><b>Wing ${wi+1} · ${esc(w.wtype||'casement')}</b>
+        <div class="muted" style="font-size:12px">${esc(w.category||'')} · ${w.series||'—'} · ${w.finish||''} · ${dimStr(w)}</div></div>
+      <div class="right"><div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div></div>
+      ${(QRO||QPO||fin)?'':` <button class="ghost sm danger no-print" onclick="event.stopPropagation();delWing('${parentId}','${w.id}')">&#x2715;</button>`}</div>
+    <div class="wb">${winFormHTML(w,r)}</div></div>`;
+}
+// winRowHTMLCorner(): the outer row for a corner/bay window itself — a summary line (wing count,
+// qty, price) plus a nested list of wingRowHTML cards and the per-joint angle controls. "One fixed
+// construction" for the corner mullion (per the user's choice) means there's no extra UI here for
+// butt/full-blind joinery — just the angle, which the Rates-configurable "Corner Mullion" section
+// prices automatically (see calcCornerWindow/prodGroupsCorner).
+function winRowHTMLCorner(w,i){
+  const r=calcWindow(w), wings=w.wings||[], fin=!!(curr()&&curr().status==='final');
+  return `<div class="winrow ${w._open?'open':''}" id="wr_${w.id}">
+    <div class="wh" onclick="toggleWin('${w.id}')"><div style="width:44px;height:44px;background:var(--panel2);border-radius:8px;display:flex;align-items:center;justify-content:center">⟪⟫</div>
+      <div style="flex:1"><b>${String(i+1).padStart(2,'0')} · ${esc(w.name||'Corner / Bay window')}</b>
+        <div class="muted" style="font-size:12px">Corner/Bay · ${dimStr(w)} · Qty ${num(w.qty)||1}</div></div>
+      <div class="right"><div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div></div>
+      ${(QRO||QPO)?'':` <button class="ghost sm danger no-print" onclick="event.stopPropagation();delWindow('${w.id}')">&#x2715;</button>`}</div>
+    <div class="wb">
+      <div class="f4" style="margin-top:14px">
+        <div class="field"><label>Window name / location</label><input data-k="name" value="${esc(w.name||'')}" oninput="upd('${w.id}',this)" onchange="upd('${w.id}',this)" placeholder="e.g. Corner window — living room"></div>
+        <div class="field"><label>Quantity</label><input data-k="qty" type="number" step="1" value="${w.qty??1}" oninput="upd('${w.id}',this)" onchange="upd('${w.id}',this)" ${fin?'disabled':''}></div>
+        <div class="field"><label>Al. Discount %</label><input data-k="alDiscount" type="number" min="0" max="100" step="0.5" value="${w.alDiscount||0}" oninput="upd('${w.id}',this)" onchange="upd('${w.id}',this)" ${fin?'disabled':''}></div>
+        <div class="field"><label>Profit %</label><input data-k="profit" type="number" step="1" value="${w.profit??20}" oninput="upd('${w.id}',this)" onchange="upd('${w.id}',this)" ${fin?'disabled':''}></div>
+      </div>
+      <div style="margin-top:10px">
+      ${wings.map((wg,wi)=>`
+        ${wi>0?`<div class="row" style="align-items:center;gap:8px;margin:8px 0 8px 14px"><span class="muted" style="font-size:12px">Joint ${wi} angle</span><input type="number" step="1" min="1" max="179" value="${(w.jointAngles||[])[wi-1]??90}" style="width:70px" ${fin?'disabled':''} onchange="setJointAngle('${w.id}',${wi-1},this.value)"><span class="muted" style="font-size:12px">° (90 = square corner)</span></div>`:''}
+        ${wingRowHTML(w.id,wg,wi)}`).join('')}
+      </div>
+      ${fin?'':`<div class="row no-print" style="margin:10px 0 4px 14px"><button class="sm" onclick="addWingTo('${w.id}')">+ Add wing</button></div>`}
+      <div class="bd-wrap">${breakdownHTML(r,w.id)}</div>
+    </div></div>`;
 }
 function opt(list,cur){ return list.map(x=>`<option ${String(cur)===String(x)?'selected':''}>${esc(x)}</option>`).join(''); }
 function optBlank(list,cur){ return `<option value="">—</option>`+list.map(x=>`<option ${String(cur)===String(x)?'selected':''}>${esc(x)}</option>`).join(''); }
@@ -6057,7 +6211,7 @@ function winFormHTML(w,r){
 function breakdownHTML(r,wid){
   // show incomplete warning if window is missing required fields
   if(wid){
-    const q=curr(), w=q&&q.windows.find(x=>x.id===wid);
+    const w=findWinObj(wid);
     if(w){
       const reason=winIncomplete(w);
       if(reason) return `<div class="card" style="margin-top:8px;border-left:3px solid #e07b00;padding:14px 18px;color:#b35900;background:var(--bg2)">
@@ -6084,9 +6238,9 @@ function breakdownHTML(r,wid){
      <div class="bd-line"><span>Per unit · <span class="muted">${money(r.perSqft)}/sqft (${r.area.toFixed(2)} sqft)</span></span><b>${money(r.withProfit)}</b></div>
      <div class="bd-line tot"><span>Line total × ${r.qty}</span><span>${money(r.lineTotal)}</span></div></div></div>`;
 }
-function toggleWin(id){ const w=curr().windows.find(x=>x.id===id); w._open=!w._open; document.getElementById('wr_'+id).classList.toggle('open',w._open); }
+function toggleWin(id){ const w=findWinObj(id); if(!w) return; w._open=!w._open; document.getElementById('wr_'+id).classList.toggle('open',w._open); }
 function pickPartFor(id,section,partName){
-  const q=curr(), w=q.windows.find(x=>x.id===id);
+  const q=curr(), w=findWinObj(id);
   w.picks=w.picks||{}; w.picks[section]=partName; save(); cloudSaveQuote(q);
   const r=calcWindow(w), wr=document.getElementById('wr_'+id);
   const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`;
@@ -6120,8 +6274,58 @@ function addWindow(code){
   q.windows.push(w); save(); cloudSaveQuote(q); renderWindows();
 }
 function delWindow(id){ const q=curr(); q.windows=q.windows.filter(w=>w.id!==id); save(); cloudSaveQuote(q); renderWindows(); }
+// newWing(): builds one wing of a corner/bay window — exactly the same shape addWindow() builds for
+// an ordinary blank window (so the EXISTING winFormHTML editor, upd() field-setter, calcWindow,
+// prodGroups and glass logic all work on a wing unmodified), just not pushed into q.windows directly.
+function newWing(wtype){
+  wtype=wtype||'casement';
+  const series=(seriesFor(wtype,'NO')[1]||seriesFor(wtype,'NO')[0]||'');
+  const des=SEED.defaultDesign; const dim={}; des.inputs.forEach(i=>dim[i.n]=i.def);
+  return {id:uid(),code:'',name:'',category:(Object.keys(IL.categoryType).find(c=>IL.categoryType[c]===wtype))||'Casement',wtype,thermal:'NO',
+    series,width:widthsFor(series)[0]||'',finish:'Natural',dim,nShutters:2,qty:1,
+    lockType:(lockTypesFor(wtype)||[])[0]||'',handleBrand:'',handle:'',handleQty:1,
+    hinge:'',netting:'',netHandleMode:'',netHandleBrand:'',netHandle:'',netHandleQty:2,glazing:'Single',glassThk:'',glassOuter:'Clear',glassInner:'Clear',glassOuterThk:'',glassInnerThk:'',spacer:(SEED.spacers[0]||{}).size||'',dividers:0,
+    fCols:0,fRows:0,brush:0,profit:20,_open:true};
+}
+function addCornerWindow(){
+  const q=curr();
+  const w={id:uid(),code:'',name:'',category:'Corner/Bay',wtype:'corner',qty:1,profit:20,alDiscount:0,
+    wings:[newWing('fixed'),newWing('casement')],jointAngles:[90],_open:true};
+  q.windows.push(w); save(); cloudSaveQuote(q); renderWindows();
+}
+function addWingTo(parentId){
+  const w=findWinObj(parentId); if(!w||w.wtype!=='corner') return;
+  w.wings=w.wings||[]; w.wings.push(newWing('fixed'));
+  w.jointAngles=w.jointAngles||[]; w.jointAngles.push(90);
+  save(); cloudSaveQuote(curr()); renderWindows();
+}
+function delWing(parentId,wingId){
+  const w=findWinObj(parentId); if(!w||w.wtype!=='corner') return;
+  const idx=(w.wings||[]).findIndex(wg=>wg.id===wingId); if(idx<0) return;
+  w.wings.splice(idx,1);
+  // Drop the joint that sat on either side of the removed wing (there's one fewer joint than wings)
+  if(w.jointAngles&&w.jointAngles.length) w.jointAngles.splice(Math.max(0,idx-1),1);
+  save(); cloudSaveQuote(curr()); renderWindows();
+}
+function setJointAngle(parentId,jointIdx,val){
+  const w=findWinObj(parentId); if(!w||w.wtype!=='corner') return;
+  w.jointAngles=w.jointAngles||[]; w.jointAngles[jointIdx]=num(val)||90;
+  save(); cloudSaveQuote(curr()); renderWindows();
+}
+// findWinObj(id): resolves a window id to its object, searching top-level windows first and then,
+// for every corner/bay window, its nested wings[] — lets the existing per-window editor machinery
+// (upd/toggleWin/pickPartFor/breakdownHTML) work unmodified on a wing, since a wing IS a full
+// window-shaped object with its own unique id.
+function findWinObj(id){
+  const q=curr(); if(!q) return null;
+  for(const w of (q.windows||[])){
+    if(w.id===id) return w;
+    if(w.wtype==='corner'){ const wg=(w.wings||[]).find(x=>x.id===id); if(wg) return wg; }
+  }
+  return null;
+}
 function upd(id,el){
-  const q=curr(), w=q.windows.find(x=>x.id===id), k=el.dataset.k;
+  const q=curr(), w=findWinObj(id), k=el.dataset.k;
   if(k.startsWith('dim_')){
     const parts=k.slice(4).split('_'), n=+parts[0]; w.dim=w.dim||{};
     if(parts.length===1){ w.dim[n]=parseLenToFt(el.value,w.dimUnit||'mm'); }
@@ -6154,6 +6358,13 @@ function upd(id,el){
   const sub=wr.querySelector('.wh .muted'); if(sub) sub.textContent=`${w.category||''} · ${w.series||'—'} · ${w.finish||''} · ${dimStr(w)} · Qty ${num(w.qty)||1}`;
   if(structural){ wr.querySelector('.wb').innerHTML=winFormHTML(w,r); }
   else { const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); }
+  // If this is a WING inside a corner/bay window, its price feeds into the parent's own total —
+  // refresh the parent row's header too so it doesn't go stale while the wing editor stays open.
+  const parent=(q.windows||[]).find(pw=>pw.wtype==='corner'&&(pw.wings||[]).some(wg=>wg.id===id));
+  if(parent){
+    const pr=calcWindow(parent), pwr=document.getElementById('wr_'+parent.id);
+    if(pwr){ const phdr=pwr.querySelector('.wh .right'); if(phdr) phdr.innerHTML=`<div style="font-weight:800">${money(pr.lineTotal)}</div><div class="muted" style="font-size:11px">${money(pr.perSqft)}/sqft</div>`; }
+  }
 }
 
 /* ---------- Design Summary ---------- */
@@ -6161,10 +6372,10 @@ function renderDesignSummary(){
   const q=curr(), ws=q.windows||[];
   document.getElementById('subview').innerHTML=`<div class="card"><div class="hd"><b>Design Summary</b><span class="muted">${ws.length} windows · ${money(quoteTotal(q))}</span></div>
    <div class="bd" style="padding:0;overflow:auto">${ws.length?`<table><thead><tr><th>#</th><th>Image</th><th>Window</th><th>Type</th><th>Series</th><th>Finish</th><th class="center">Size (mm)</th><th class="center">Qty</th><th class="right">Rate/sqft</th><th class="right">Amount</th></tr></thead>
-    <tbody>${ws.map((w,i)=>{const r=calcWindow(w);const c=DB.rates.catalogue.find(x=>x.code===w.code);return `<tr>
-      <td>${String(i+1).padStart(2,'0')}</td><td>${catImg(c.code,c)?`<img src="${catImg(c.code,c)}" style="width:38px;height:38px;object-fit:contain">`:''}</td>
-      <td><b>${esc(w.name||w.code||'Window')}</b><br><span class="muted" style="font-size:11px">${esc(w.code||'')}</span></td>
-      <td>${esc(w.category||'')}</td><td>${esc(w.series||'')}</td><td>${esc(w.finish||'')}</td>
+    <tbody>${ws.map((w,i)=>{const r=calcWindow(w);const c=DB.rates.catalogue.find(x=>x.code===w.code);const cCode=c?c.code:'';return `<tr>
+      <td>${String(i+1).padStart(2,'0')}</td><td>${catImg(cCode,c)?`<img src="${catImg(cCode,c)}" style="width:38px;height:38px;object-fit:contain">`:''}</td>
+      <td><b>${esc(w.name||w.code||(w.wtype==='corner'?'Corner/Bay window':'Window'))}</b><br><span class="muted" style="font-size:11px">${esc(w.code||'')}</span></td>
+      <td>${esc(w.category||(w.wtype==='corner'?'Corner/Bay':''))}</td><td>${esc(w.series||(w.wtype==='corner'?(w.wings||[]).map(wg=>wg.series).filter(Boolean).join('+'):''))}</td><td>${esc(w.finish||'')}</td>
       <td class="center">${dimStr(w)}</td><td class="center">${r.qty}</td><td class="right">${money(r.perSqft)}</td><td class="right">${money(r.lineTotal)}</td></tr>`;}).join('')}</tbody>
     <tfoot><tr><td colspan="9" class="right"><b>GRAND TOTAL</b></td><td class="right"><b>${money(quoteTotal(q))}</b></td></tr></tfoot></table>`
     :'<div class="empty">No windows to summarise.</div>'}</div></div>`;
@@ -8379,6 +8590,23 @@ function doPrint(id,mode){
       while(row.length<3) row.push(null);
       return `<tr>${row.map((w,ci)=>{
         if(!w) return `<td style="border:1px solid #333;width:33%"></td>`;
+        if((w.wtype||'casement')==='corner'){
+          // Corner/Bay window plan+elevation drawing is a later phase — for now the printed Design
+          // Summary shows a clean text placeholder (wing list + joint angles) instead of attempting
+          // the single-rectangle dsGeometry/elevationSVG pipeline, which doesn't apply to this shape.
+          const idx2=ws.indexOf(w), wings2=(w.wings||[]).filter(wg=>(wg.wtype||'casement')!=='corner');
+          const wLabel2=w.name||('W-'+String(idx2+1).padStart(2,'0'));
+          return `<td style="border:1px solid #333;width:33%;vertical-align:top;padding:5px 6px;font-family:Arial,sans-serif">
+            <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px">
+              <span style="font-weight:900;font-size:12px;color:#000">${String(idx2+1).padStart(4,'0')}</span>
+              <div style="font-size:10px;text-align:right;color:#000"><b>${esc(wLabel2)}</b></div>
+            </div>
+            <div style="font-size:10px;color:#000;margin-bottom:4px"><b>Corner / Bay window</b> · ${num(w.qty)||1} unit(s)</div>
+            <div style="font-size:9.5px;color:#000;line-height:1.5">
+              ${wings2.map((wg,wi)=>`<div>Wing ${wi+1}: ${esc(wg.wtype||'casement')} · ${esc(wg.series||'—')} · ${dimStr(wg)}</div>`).join('')}
+              ${(w.jointAngles||[]).map((a,ji)=>`<div style="color:#555">Joint ${ji+1}: ${num(a)||90}°</div>`).join('')}
+            </div></td>`;
+        }
         const geo=dsGeometry(w);
         const wMm=geo.wMm,hMm=geo.hMm;
         const wtype=w.wtype||'casement';
