@@ -5463,6 +5463,7 @@ function cwSlabLines(w){
 function calcCurtainWallWindow(w){
   const cols=cwCols(w), rows=cwRows(w);
   const nCols=cols.length, nRows=rows.length, mullionCount=nCols+1, lineCount=nRows+1;
+  const transomSegCount=nCols*lineCount;
   const widthMm=cols.reduce((a,b)=>a+b,0), heightMm=rows.reduce((a,b)=>a+b,0);
   const OW=widthMm/FT_MM, OH=heightMm/FT_MM, area=OW*OH;
   const series=w.series, width=w.width, finish=w.finish||'Natural', glazing=w.glazing||'Single';
@@ -5487,6 +5488,11 @@ function calcCurtainWallWindow(w){
   addCwSec('Cover Plate','Cover Plate',memberRunFt);
   addCwSec('Pressure Plate','Pressure Plate',memberRunFt);
   addCwSec('U-Insert','U-Insert',memberRunFt);
+  // Cleat is a genuine aluminium cut (CW2H small / CW1A LN "Big Cleat 2" / CW2G very-big, etc. — pick
+  // whichever this system uses, same multi-part dropdown as any other section), but unlike Cover
+  // Plate/Pressure Plate it's NOT a full-length run alongside each member: only a short 2" stub is cut
+  // at each transom segment, one per segment. 2" = 2/12 ft.
+  addCwSec('Cleat','Cleat',transomSegCount*(2/12));
   const aluminium=sec.reduce((s,x)=>s+x.amount,0);
   // Bracket/connector hardware is priced per piece through its own fully-editable Curtain Wall
   // Hardware table (DB.rates.curtainWallHardware[series] = [{name,qty,unit,rate}]), not through the
@@ -5504,7 +5510,7 @@ function calcCurtainWallWindow(w){
     mullion_count:mullionCount,
     line_count:lineCount,
     straight_mullion_count:Math.max(0,mullionCount-2),
-    transom_seg_count:nCols*lineCount,
+    transom_seg_count:transomSegCount,
     splice_count:splicesPerMullion*mullionCount,
     slab_count:mullionCount*slabLineCount,
     outer_height:OH,
@@ -5618,6 +5624,10 @@ function prodGroupsCurtainWall(w){
       {len:Math.ceil(widthMm),cnt:lineCount*qty}
     ]);
   });
+  // Cleat: one short 2" (≈51mm) stub cut per transom segment — not a full-length run — so it's its own
+  // single-length cut-list entry rather than following the Cover Plate/Pressure Plate pattern above.
+  const transomSegCount=nCols*lineCount;
+  if(series&&hasSection(series,'Cleat',null)) g('Cleat',partOf('Cleat'),[{len:51,cnt:transomSegCount*qty}]);
   return groups;
 }
 function prodGroups(w){
@@ -8070,14 +8080,18 @@ const SEC_GROUPS=[
   // Per the user, this is a Curtain-Wall-family concept and should be scoped the same way (see
   // renderSysTable's secGroups filter) — not shown on ordinary window systems.
   ['Corner',      ['Corner Mullion']],
-  // Curtain Wall (see calcCurtainWallWindow): CW Mullion/CW Transom are the only pieces still priced
-  // as aluminium profile rft lines through this parts table (they're genuine extrusions, same as any
-  // other profile cut). The 5 bracket/connector types (Bracket A/B, Cleat C, Splice D1, Slab Anchor
-  // D2) are per-piece structural hardware, NOT aluminium profile cuts, so they're priced instead
-  // through their own "Curtain Wall Hardware" table below (DB.rates.curtainWallHardware) — same
-  // pattern as Casement/Fixed/Sliding Hardware, except their quantities are engineering-calculated
-  // (not a user Qty Formula) so that table only needs a rate per bracket type per series.
-  ['Curtain Wall',['CW Mullion','CW Transom','Cover Plate','Pressure Plate','U-Insert']],
+  // Curtain Wall (see calcCurtainWallWindow): CW Mullion/CW Transom/Cleat are genuine aluminium
+  // extrusions, so they're priced as rft profile cuts through this same parts table, with the actual
+  // catalogue part (CW2H small cleat / CW1A LN "Big Cleat 2" / CW2G very-big cleat, etc.) picked per
+  // quote exactly like any other section with multiple tagged parts — NOT a flat per-piece hardware
+  // rate, since different systems genuinely use different cleat profiles at different rft costs. Cleat
+  // is cut to a fixed 2" length per transom segment (see calcCurtainWallWindow), not the full transom
+  // run. The remaining 4 bracket/connector types (Bracket A/B, Splice D1, Slab Anchor D2) are per-piece
+  // structural hardware, NOT aluminium profile cuts, so they're priced instead through their own
+  // "Curtain Wall Hardware" table below (DB.rates.curtainWallHardware) — same pattern as
+  // Casement/Fixed/Sliding Hardware, except their quantities are engineering-calculated (not a user
+  // Qty Formula) so that table only needs a rate per bracket type per series.
+  ['Curtain Wall',['CW Mullion','CW Transom','Cleat','Cover Plate','Pressure Plate','U-Insert']],
 ];
 const ALL_SECTIONS=SEC_GROUPS.flatMap(([,s])=>s);
 // Width options available for system profiles — see sysWidthsList() (defined near widthsFor): this is
