@@ -9992,11 +9992,33 @@ function doPrint(id,mode){
         // counts); every other window keeps its original 1×1 box, unaffected.
         const wtypeForSpan=(w.wtype||'casement');
         let colSpan=1, rowSpan=1;
+        // dsGeometry(w) is computed once here and reused below (geo=_g) instead of calling it twice —
+        // also means the span sizing always sees the EXACT same geometry that gets drawn.
+        const _g=(wtypeForSpan==='corner')?null:dsGeometry(w);
         if(wtypeForSpan==='curtainwall'){
-          const _g=dsGeometry(w);
-          const nColsCw=(_g.colsMm||[]).length, nRowsCw=(_g.rowsMm||[]).length;
+          let nColsCw, nRowsCw;
+          if(_g.cwZonesGeo){
+            // Multi-zone: a single zone's own column/row count understates the real complexity (the
+            // OLD code read _g.colsMm/_g.rowsMm, which for a zoned window is only the TOPMOST zone's
+            // own grid — every other zone's width/height rulers were silently dropped and the box was
+            // sized far too small, which is what produced cramped/overlapping labels and, since the box
+            // was only 1×1 in the 3-up grid, a page that was mostly blank. Size instead off the widest
+            // zone's column count (zones don't stack horizontally, so columns don't add across zones)
+            // and the TOTAL row count across every zone (zones stack vertically, so every zone's own
+            // rows need their own vertical label room).
+            nColsCw=Math.max(..._g.cwZonesGeo.map(z=>z.colsMm.length));
+            nRowsCw=_g.cwZonesGeo.reduce((a,z)=>a+z.rowsMm.length,0);
+          } else {
+            nColsCw=(_g.colsMm||[]).length; nRowsCw=(_g.rowsMm||[]).length;
+          }
           colSpan=nColsCw<=3?1:(nColsCw<=6?2:3);
           rowSpan=nRowsCw<=2?1:(nRowsCw<=4?2:3);
+          // Every zone beyond the topmost needs its own dedicated width-label strip inside the picture
+          // (see widthOverlaySvg below) — give it the vertical room, even when the row count alone
+          // wouldn't have asked for it.
+          if(_g.cwZonesGeo && _g.cwZonesGeo.length>1){
+            rowSpan=Math.min(3, Math.max(rowSpan, _g.cwZonesGeo.length>=3?3:2));
+          }
         }
         const spanStyle=`grid-column:span ${colSpan};grid-row:span ${rowSpan};`;
         if((w.wtype||'casement')==='corner'){
@@ -10016,7 +10038,7 @@ function doPrint(id,mode){
               ${(w.jointAngles||[]).map((a,ji)=>`<div style="color:#555">Joint ${ji+1}: ${num(a)||90}°</div>`).join('')}
             </div></div>`;
         }
-        const geo=dsGeometry(w);
+        const geo=_g;
         const wMm=geo.wMm,hMm=geo.hMm;
         const wtype=w.wtype||'casement';
         // Image box: 90×115 for an ordinary 1×1 box, scaled up proportionally with colSpan/rowSpan for
@@ -10035,7 +10057,36 @@ function doPrint(id,mode){
         const DH=22; // width of height-dim SVG column
         const rowsMm=geo.rowsMm, rowsTotal=geo.rowsTotalMm||hMm;
         let heightSvg;
-        if(rowsMm.length>=2){
+        if(geo.cwZonesGeo){
+          // Multi-zone: geo.rowsMm above is only the TOPMOST zone's own rows (dsGeometry keeps it for
+          // single-zone callers), so building the ruler from it silently drops every other zone's row
+          // heights. Walk the zones top (last index — cwZonesGeo is ordered bottom-to-top) to bottom,
+          // and within each zone its own rows in their stored top-to-bottom order, to get one
+          // continuous, correctly-ordered list of EVERY zone's real row heights — this is what makes
+          // every zone's true size show up instead of just the top one's.
+          const allRows=[];
+          for(let zi=geo.cwZonesGeo.length-1; zi>=0; zi--){
+            const zr=geo.cwZonesGeo[zi].rowsMm;
+            zr.forEach((h,ri)=>{ allRows.push({h, lastOfZone: ri===zr.length-1 && zi>0}); });
+          }
+          const segs=allRows.map(r=>({h:r.h, px:Math.round(iH*r.h/(rowsTotal||1)), lastOfZone:r.lastOfZone}));
+          const ah=5, lx=DH-6;
+          let s=`<line x1="${lx}" y1="0" x2="${lx}" y2="${iH}" stroke="#cc0000" stroke-width="1.5"/>`;
+          s+=`<polygon points="${lx},0 ${lx-3},${ah} ${lx+3},${ah}" fill="#cc0000"/>`;
+          s+=`<polygon points="${lx},${iH} ${lx-3},${iH-ah} ${lx+3},${iH-ah}" fill="#cc0000"/>`;
+          let cy=0;
+          segs.forEach((seg,si)=>{
+            const mid=cy+seg.px/2;
+            s+=`<text x="${lx-8}" y="${mid}" text-anchor="middle" font-family="Arial" font-size="8" font-weight="700" fill="#cc0000" transform="rotate(-90,${lx-8},${mid})">${seg.h}</text>`;
+            cy+=seg.px;
+            if(si<segs.length-1){
+              // Bolder tick at a zone boundary so the printed sheet shows, at a glance, where one
+              // zone's own grid ends and the next one's begins.
+              s+=`<line x1="${lx-5}" y1="${cy}" x2="${lx+5}" y2="${cy}" stroke="#cc0000" stroke-width="${seg.lastOfZone?2.5:1.5}"/>`;
+            }
+          });
+          heightSvg=`<svg width="${DH}" height="${iH}" style="display:block;overflow:visible" xmlns="http://www.w3.org/2000/svg">${s}</svg>`;
+        } else if(rowsMm.length>=2){
           const segs=rowsMm.map(h=>({h,px:Math.round(iH*h/(rowsTotal||1))}));
           const ah=5; // arrowhead size
           const lx=DH-6; // x of vertical line
@@ -10071,8 +10122,53 @@ function doPrint(id,mode){
         const DW=16; // height of width-dim SVG row
         const ah2=5;
         const colsMm=geo.colsMm, colsTotal=geo.colsTotalMm||wMm;
-        let wSvg;
-        if(colsMm.length>=2){
+        let wSvg, widthOverlaySvg='', topZoneLeftPx=0;
+        if(geo.cwZonesGeo){
+          // Each zone can have its own columns, width and left offset, so one ruler stretched across
+          // the full picture (the OLD behaviour — it used geo.colsMm/geo.colsTotal, i.e. only the
+          // TOPMOST zone's own columns, scaled as if they spanned the WHOLE bounding width) mislabels
+          // every zone except possibly the top one. Instead: the topmost zone's own columns go in the
+          // usual strip above the picture (sized and indented to ITS OWN span, not the full width), and
+          // every zone below gets its own thin dashed ruler drawn right at its own top edge, inside the
+          // picture, using exactly the same x/y math elevationSVG uses for that zone's box — so it can
+          // never drift out of alignment with the drawing underneath it.
+          const boundW=geo.colsTotalMm||wMm, boundH=geo.rowsTotalMm||hMm;
+          const zonesPx=geo.cwZonesGeo.map(z=>{
+            const zW=z.widthMm||1, zOffX=z.offsetXMm||0, zYTop=z.yTopMm||0, zH=z.heightMm||1;
+            return {z, zx0:Math.round(iW*zOffX/boundW), zx1:Math.round(iW*(zOffX+zW)/boundW),
+              zy0:Math.round(iH*zYTop/boundH), zy1:Math.round(iH*(zYTop+zH)/boundH)};
+          });
+          const top=zonesPx[zonesPx.length-1]; // topmost zone — cwZonesGeo is ordered bottom-to-top
+          topZoneLeftPx=top.zx0;
+          const topW=Math.max(1,top.zx1-top.zx0);
+          { const ly=DW-4;
+            let s=`<line x1="0" y1="${ly}" x2="${topW}" y2="${ly}" stroke="#cc0000" stroke-width="1.5"/>`;
+            s+=`<polygon points="0,${ly} ${ah2},${ly-3} ${ah2},${ly+3}" fill="#cc0000"/>`;
+            s+=`<polygon points="${topW},${ly} ${topW-ah2},${ly-3} ${topW-ah2},${ly+3}" fill="#cc0000"/>`;
+            let cx=0; const tc=top.z.colsMm, tcTotal=top.z.widthMm||1;
+            tc.forEach((segMm,si)=>{
+              const segPx=Math.round(topW*segMm/(tcTotal||1));
+              const mid=cx+segPx/2;
+              s+=`<text x="${mid}" y="${ly-5}" text-anchor="middle" font-family="Arial" font-size="8" font-weight="700" fill="#cc0000">${segMm}</text>`;
+              cx+=segPx;
+              if(si<tc.length-1) s+=`<line x1="${cx}" y1="${ly-5}" x2="${cx}" y2="${ly+5}" stroke="#cc0000" stroke-width="1.5"/>`;
+            });
+            wSvg=`<svg width="${topW}" height="${DW}" style="display:block;overflow:visible" xmlns="http://www.w3.org/2000/svg">${s}</svg>`;
+          }
+          let ov='';
+          zonesPx.slice(0,-1).forEach(zp=>{ // every zone EXCEPT the topmost (already drawn above)
+            const zw=Math.max(1,zp.zx1-zp.zx0), ly=zp.zy0+9;
+            ov+=`<line x1="${zp.zx0}" y1="${ly}" x2="${zp.zx1}" y2="${ly}" stroke="#cc0000" stroke-width="1.2" stroke-dasharray="2,1.5"/>`;
+            let cx=zp.zx0; const tc=zp.z.colsMm, tcTotal=zp.z.widthMm||1;
+            tc.forEach((segMm,si)=>{
+              const segPx=Math.round(zw*segMm/(tcTotal||1));
+              const mid=cx+segPx/2;
+              ov+=`<text x="${mid}" y="${ly-3}" text-anchor="middle" font-family="Arial" font-size="7" font-weight="700" fill="#cc0000">${segMm}</text>`;
+              cx+=segPx;
+            });
+          });
+          widthOverlaySvg=ov?`<svg width="${iW}" height="${iH}" viewBox="0 0 ${iW} ${iH}" style="display:block;overflow:visible;position:absolute;top:0;left:0;pointer-events:none" xmlns="http://www.w3.org/2000/svg">${ov}</svg>`:'';
+        } else if(colsMm.length>=2){
           const ly=DW-4;
           let s=`<line x1="0" y1="${ly}" x2="${iW}" y2="${ly}" stroke="#cc0000" stroke-width="1.5"/>`;
           s+=`<polygon points="0,${ly} ${ah2},${ly-3} ${ah2},${ly+3}" fill="#cc0000"/>`;
@@ -10110,12 +10206,13 @@ function doPrint(id,mode){
           <div style="display:flex;gap:7px;align-items:flex-start">
             <!-- Dim block: height SVG left of image, width SVG above image -->
             <div style="flex-shrink:0">
-              <!-- Width SVG row: offset by DH to align over image only -->
-              <div style="margin-left:${DH}px;margin-bottom:2px">${wSvg}</div>
+              <!-- Width SVG row: offset by DH to align over image only (and, for a zoned curtain wall,
+                   by the topmost zone's own left offset so its ruler sits right over its own columns) -->
+              <div style="margin-left:${DH+topZoneLeftPx}px;margin-bottom:2px">${wSvg}</div>
               <!-- Height SVG + Image row -->
               <div style="display:flex;align-items:flex-start;gap:0">
                 ${heightSvg}
-                <div style="line-height:0">${picHtml}</div>
+                <div style="line-height:0;position:relative">${picHtml}${widthOverlaySvg}</div>
               </div>
               <div style="margin-left:${DH}px;margin-top:3px;font-size:8px;color:#cc0000;font-style:italic;font-weight:600;font-family:Arial">Viewed from ${geo.outsideView?'Outside':'Inside'}</div>
             </div>
