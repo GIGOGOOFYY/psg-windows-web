@@ -4313,10 +4313,6 @@ function customSystemMeta(name){
   if(!DB.rates.systemMeta[name]) DB.rates.systemMeta[name]={thermal:'NO',wtypes:['casement','fixed','awning']};
   return DB.rates.systemMeta[name];
 }
-function setCwSystemType(sys,type){
-  customSystemMeta(sys).curtainWallType=(type==='structural')?'structural':'stick';
-  save(); toast('Saved'); renderSysTable();
-}
 // One-time cleanup: hwSeriesList() (Rates > Casement & Awning / Fixed / Sliding Window Hardware
 // dropdowns) used to build its "is this name a built-in?" check from only the REQUESTED wtype's own
 // seed list, so a built-in series that belongs to a DIFFERENT wtype (e.g. BOX_SLIDING, built into
@@ -5461,13 +5457,50 @@ function cwSlabLines(w){
   return out;
 }
 // cwEffectiveType: which cap config (stick/captured vs structural glazing) applies to THIS window —
-// the per-window w.cwType override if the user picked one on the quotation, else the system's own
-// Rates-page default (customSystemMeta(series).curtainWallType). Lets two quotes on the same system
-// use different configs (e.g. the same CW-1 profile sold stick on one job, structural on another)
-// without having to flip the system-wide Rates setting back and forth between quotes.
-function cwEffectiveType(w){
-  if(w.cwType==='stick'||w.cwType==='structural') return w.cwType;
-  return customSystemMeta(w.series).curtainWallType||'stick';
+// chosen directly on the quotation's "Curtain Wall Type" field, per window (no system-wide Rates
+// setting any more — a window that hasn't been set explicitly simply defaults to 'stick').
+function cwEffectiveType(w){ return w.cwType==='structural'?'structural':'stick'; }
+// evalVentHwQty: a standalone copy of calcWindow's own qty-formula grammar (keyword[*multiplier] terms
+// summed with +/- signs, plus the "<keyword><op><number>?<true>:<false>" conditional form), but taking
+// a plain {keyword:value} lookup instead of closures over one window's OH/OW/etc — so it can be run
+// once per VENT CELL (each with its own tiny outer_perim/outer_area/shutter_perim/shutter_area) against
+// the SAME admin-configured "Casement & Awning Hardware" table (DB.rates.casementHardware[series])
+// ordinary casement/awning windows already use. A keyword this vent context doesn't support (net_*,
+// hinge_qty, divider_qty — vents have no net/hinge-model/divider selection) simply reads as 0, same as
+// any other formula term the engine can't resolve.
+const VENT_HW_KEYWORDS='outer_perim|shutter_perim|net_perim|outer_area|shutter_area|net_area|net_height|net_width|net_count|shutter_count|hinge_qty|divider_qty|height_step|width_step|fixed_perim|outer_height|outer_width|shutter_height|shutter_width';
+function evalVentHwQty(qty,kw){
+  if(typeof qty==='number') return qty;
+  const raw=String(qty||'').trim();
+  const condRe=/^([a-zA-Z_]+)\s*(>=|<=|==|!=|>|<)\s*(-?[\d.]+)\s*\?\s*([^:]*):(.*)$/;
+  const kwOnlyRe=new RegExp(`^(?:${VENT_HW_KEYWORDS})$`,'i');
+  const termRe=new RegExp(`^(${VENT_HW_KEYWORDS})(?:[*x]([\\d.]+))?$`,'i');
+  const condM=raw.match(condRe);
+  if(condM){
+    const [,kwRaw,op,numRaw,trueExpr,falseExpr]=condM;
+    const k=kwRaw.toLowerCase();
+    if(kwOnlyRe.test(k)){
+      const lhs=num(kw[k])||0, rhs=parseFloat(numRaw);
+      let cond=false;
+      if(op==='>=') cond=lhs>=rhs; else if(op==='<=') cond=lhs<=rhs; else if(op==='>') cond=lhs>rhs;
+      else if(op==='<') cond=lhs<rhs; else if(op==='==') cond=lhs===rhs; else if(op==='!=') cond=lhs!==rhs;
+      return evalVentHwQty(cond?trueExpr.trim():falseExpr.trim(),kw);
+    }
+  }
+  const s=raw.replace(/\s/g,'');
+  if(!s) return 0;
+  const parts=s.match(/[+-]?[^+-]+/g);
+  if(!parts) return num(s)||0;
+  let total=0, matchedAny=false;
+  for(const p of parts){
+    const sign=p[0]==='-'?-1:1;
+    const body=(p[0]==='+'||p[0]==='-')?p.slice(1):p;
+    if(!body) continue;
+    const tm=body.match(termRe);
+    if(tm){ matchedAny=true; total+=sign*(num(kw[tm[1].toLowerCase()])||0)*(tm[2]?parseFloat(tm[2]):1); }
+    else{ const n=parseFloat(body); if(isNaN(n)) return num(s)||0; matchedAny=true; total+=sign*n; }
+  }
+  return matchedAny?total:(num(s)||0);
 }
 function calcCurtainWallWindow(w){
   const cols=cwCols(w), rows=cwRows(w);
@@ -5510,20 +5543,38 @@ function calcCurtainWallWindow(w){
   addCwSec('Cleat','Cleat',transomSegCount*(2/12));
   // Openable vents: w.cwVents (keyed 'row_col', same true indices cwRows()/cwCols() use) flags which
   // module cells are a casement or awning vent instead of fixed glass — see cwBodyHTML's "Openable
-  // vents" picker and dsGeometry's ventTypeGrid (drives the swing-symbol drawn on the elevation). The
-  // vent's own frame/sash is priced as its own aluminium section ("Vent Sash") sized to that cell's
-  // actual perimeter — a 1×1 awning vent needs far less sash than a 2×3 one, so it can't be a flat
-  // per-vent rate the way hardware below is. Handle/hinge hardware for these vents is priced through
-  // the ordinary Curtain Wall Hardware table using the casement_vent_count/awning_vent_count/
-  // vent_count keywords below, same as every other bracket/connector.
+  // vents" picker and dsGeometry's ventTypeGrid (drives the swing-symbol drawn on the elevation). Each
+  // flagged cell is priced as its own tiny standalone casement/awning window: its own Outer frame +
+  // Shutter sash aluminium (the SAME Outer/Shutter sections an ordinary window uses, each vent its own
+  // addCwSec call since vent sizes vary), plus its own hardware/accessories pulled from the SAME
+  // admin-configured "Casement & Awning Hardware" table (DB.rates.casementHardware[series]) an ordinary
+  // casement/awning window already uses — evaluated per vent via evalVentHwQty using that vent's own
+  // perimeter/area (shutter_count fixed at 1 per vent) — then added individually to this window's own
+  // hw[] below (NOT pooled into one line, so a multi-vent window's hardware breakdown shows per vent).
+  // Bracket/connector-style hardware the admin prices as a flat count rather than a casement-style
+  // formula can still be added via the existing Curtain Wall Hardware table using casement_vent_count/
+  // awning_vent_count/vent_count/vent_perimeter_ft below.
   const cwVents=w.cwVents||{};
   let casementVentCount=0, awningVentCount=0, ventPerimeterFt=0;
   cols.forEach((colW,ci)=>{ rows.forEach((rowH,ri)=>{
     const t=cwVents[ri+'_'+ci];
-    if(t==='casement') casementVentCount++; else if(t==='awning') awningVentCount++; else return;
-    ventPerimeterFt+=2*((colW/FT_MM)+(rowH/FT_MM));
+    if(t!=='casement'&&t!=='awning') return;
+    if(t==='casement') casementVentCount++; else awningVentCount++;
+    const vOW=colW/FT_MM, vOH=rowH/FT_MM, vPerim=2*(vOW+vOH), vArea=vOW*vOH;
+    ventPerimeterFt+=vPerim;
+    addCwSec('Outer','Outer',vPerim);
+    addCwSec('Shutter','Shutter',vPerim);
+    const vKw={outer_perim:vPerim,shutter_perim:vPerim,outer_area:vArea,shutter_area:vArea,
+      outer_height:vOH,outer_width:vOW,shutter_height:vOH,shutter_width:vOW,shutter_count:1,
+      net_perim:0,net_area:0,net_height:0,net_width:0,net_count:0,hinge_qty:0,divider_qty:0,
+      height_step:0,width_step:0,fixed_perim:0};
+    ((DB.rates.casementHardware||{})[series]||[]).forEach(item=>{
+      const q=evalVentHwQty(item.qty,vKw), rate=num(item.rate)||0;
+      // Row number shown bottom-to-top (R1 = bottom), same convention as the Rows input and the
+      // Openable vents picker in cwBodyHTML, so this label matches what the admin actually clicked.
+      if(q>0) hw.push({label:(item.name||'')+' ('+(t==='casement'?'Casement':'Awning')+' vent C'+(ci+1)+'·R'+(rows.length-ri)+')',qty:+q.toFixed(2),rate,unit:item.unit||'pc',amount:q*rate,note:''});
+    });
   }); });
-  addCwSec('Vent Sash','Vent Sash',ventPerimeterFt);
   const aluminium=sec.reduce((s,x)=>s+x.amount,0);
   // Bracket/connector hardware is priced per piece through its own fully-editable Curtain Wall
   // Hardware table (DB.rates.curtainWallHardware[series] = [{name,qty,unit,rate}]), not through the
@@ -5665,11 +5716,13 @@ function prodGroupsCurtainWall(w){
   // single-length cut-list entry rather than following the Cover Plate/Pressure Plate pattern above.
   const transomSegCount=nCols*lineCount;
   if(series&&hasSection(series,'Cleat',null)) g('Cleat',partOf('Cleat'),[{len:51,cnt:transomSegCount*qty}]);
-  // Vent Sash: each flagged cell's own 4 sash sides (2 of its width, 2 of its height), pooled by exact
-  // length across every vent so identical-size vents consolidate into one cut-list line instead of one
-  // per vent. Lengths vary cell-to-cell (unlike Cleat's fixed 2"), so this can't reuse the g() helper's
-  // simple two-length shape above — it has to build its own length→count tally first.
-  if(series&&hasSection(series,'Vent Sash',null)){
+  // Openable vents: each flagged cell gets its own Outer frame + Shutter sash — the SAME two sections
+  // an ordinary casement/awning window cuts — each with its own 4 sides (2 of the cell's width, 2 of
+  // its height), pooled by exact length across every vent so identical-size vents consolidate into one
+  // cut-list line instead of one per vent. Lengths vary cell-to-cell, so this can't reuse the g()
+  // helper's simple two-length shape above — it has to build its own length→count tally first.
+  ['Outer','Shutter'].forEach(secName=>{
+    if(!(series&&hasSection(series,secName,null))) return;
     const cwVents=w.cwVents||{};
     const tally={};
     cols.forEach((colW,ci)=>{ rows.forEach((rowH,ri)=>{
@@ -5679,8 +5732,8 @@ function prodGroupsCurtainWall(w){
       tally[lw]=(tally[lw]||0)+2; tally[lh]=(tally[lh]||0)+2;
     }); });
     const pieces=Object.keys(tally).map(len=>({len:+len,cnt:tally[len]*qty}));
-    if(pieces.length) g('Vent Sash',partOf('Vent Sash'),pieces);
-  }
+    if(pieces.length) g(secName,partOf(secName),pieces);
+  });
   return groups;
 }
 function prodGroups(w){
@@ -6630,8 +6683,8 @@ function cwSetRow(id,idx,val){ const w=findWinObj(id); w.cwRows=w.cwRows||[]; w.
 function cwSetSlab(id,lineIdx,checked){ const w=findWinObj(id); const n=cwRows(w).length+1; w.cwSlabs=cwSlabLines(w); w.cwSlabs[lineIdx]=!!checked; cwRefresh(id); }
 function cwSetSlabHt(id,lineIdx,val){ const w=findWinObj(id); w.cwSlabHt=w.cwSlabHt||{}; w.cwSlabHt[lineIdx]=num(val)||''; save(); cloudSaveQuote(curr()); }
 // cwSetVent: flags module cell (row,col) — true underlying indices, same as cwRows()/cwCols() — as a
-// casement/awning vent ('' clears back to fixed glass). Read by calcCurtainWallWindow (Vent Sash
-// section + hardware keywords) and dsGeometry's ventTypeGrid (elevation swing-symbol).
+// casement/awning vent ('' clears back to fixed glass). Read by calcCurtainWallWindow (Outer/Shutter
+// aluminium + per-vent Casement & Awning Hardware) and dsGeometry's ventTypeGrid (elevation swing-symbol).
 function cwSetVent(id,r,c,type){ const w=findWinObj(id); w.cwVents=w.cwVents||{}; const k=r+'_'+c;
   if(type) w.cwVents[k]=type; else delete w.cwVents[k];
   cwRefresh(id);
@@ -6639,7 +6692,7 @@ function cwSetVent(id,r,c,type){ const w=findWinObj(id); w.cwVents=w.cwVents||{}
 // cwSetType: per-window override of Curtain Wall Type ('' clears back to the system's Rates-page
 // default). See cwEffectiveType() — this is read by calcCurtainWallWindow/prodGroupsCurtainWall to
 // decide Pressure Plate vs U-Insert for THIS window specifically.
-function cwSetType(id,val){ const w=findWinObj(id); if(val==='stick'||val==='structural') w.cwType=val; else delete w.cwType; cwRefresh(id); }
+function cwSetType(id,val){ const w=findWinObj(id); w.cwType=(val==='structural')?'structural':'stick'; cwRefresh(id); }
 function cwBodyHTML(w){
   const r=calcWindow(w), fin=!!(curr()&&curr().status==='final');
   const bind=`oninput="upd('${w.id}',this)" onchange="upd('${w.id}',this)"`;
@@ -6665,10 +6718,9 @@ function cwBodyHTML(w){
    </div>
    <div class="f4" style="margin-top:-4px">
      <div class="field">
-       <label>Curtain Wall Type${w.cwType?'':' <span class="muted" style="font-weight:400">(default)</span>'}</label>
+       <label>Curtain Wall Type</label>
        <select onchange="cwSetType('${w.id}',this.value)">
-         <option value="" ${!w.cwType?'selected':''}>Default — ${customSystemMeta(w.series||'').curtainWallType==='structural'?'Structural Glazing':'Stick / Captured'}</option>
-         <option value="stick" ${w.cwType==='stick'?'selected':''}>Stick / Captured (Cover Plate + Pressure Plate)</option>
+         <option value="stick" ${w.cwType!=='structural'?'selected':''}>Stick / Captured (Cover Plate + Pressure Plate)</option>
          <option value="structural" ${w.cwType==='structural'?'selected':''}>Structural Glazing (Cover Plate + U-Insert)</option>
        </select>
      </div>
@@ -6716,7 +6768,7 @@ function cwBodyHTML(w){
         ${slabs.map((s,li)=>`<div class="field" style="min-width:160px"><label><input type="checkbox" ${s?'checked':''} onchange="cwSetSlab('${w.id}',${li},this.checked)" style="width:auto;margin-right:6px">${li===0?'Head (top edge)':(li===slabs.length-1?'Sill (bottom edge)':'Transom line '+li)}</label>
           ${s?`<input type="number" min="0" placeholder="Slab-to-slab height (mm)" value="${((w.cwSlabHt||{})[li])||''}" onchange="cwSetSlabHt('${w.id}',${li},this.value)" style="margin-top:4px">`:''}</div>`).join('')}
       </div>
-      <div style="margin:14px 0 6px"><b style="font-size:12.5px">Openable vents</b> <span class="muted" style="font-size:11.5px">— mark any module cell as a casement or awning vent instead of fixed glass. Each vent's sash is priced as its own "Vent Sash" aluminium section (pick the actual profile under Rates → Sections Used), sized to that cell's own perimeter; vent handles/hinges price through Curtain Wall Hardware using the casement_vent_count/awning_vent_count/vent_count keywords.</span></div>
+      <div style="margin:14px 0 6px"><b style="font-size:12.5px">Openable vents</b> <span class="muted" style="font-size:11.5px">— mark any module cell as a casement or awning vent instead of fixed glass. Each vent is priced like its own small casement/awning window: Outer frame + Shutter sash aluminium (pick the actual profiles under Rates → Sections Used — same Outer/Shutter tags an ordinary window uses) sized to that cell's own perimeter, plus its own hardware/accessories from the Casement &amp; Awning Hardware table. Bracket-style hardware priced as a flat count can still go through Curtain Wall Hardware using the casement_vent_count/awning_vent_count/vent_count/vent_perimeter_ft keywords.</span></div>
       <div class="row" style="flex-wrap:wrap;gap:8px">
         ${rows.map((rr,ri)=>ri).slice().reverse().map(ri=>cols.map((cc,ci)=>{
           // Same bottom-to-top row numbering as the Rows boxes above (R${rows.length-ri}), left-to-
@@ -8091,7 +8143,6 @@ function renderRates(){
        <button class="sm danger" onclick="promptDelSystem()">Delete System</button>
      </div></div><div class="bd">
      <div class="field" style="max-width:280px"><label>System</label><select id="sysSel" onchange="renderSysTable();if(ERL)restrictRates()">${sysNames.map(s=>`<option>${s}${hasRates(s)?'':' (no rates)'}</option>`).join('')}</select></div>
-     <div id="cwTypeRow"></div>
      <div id="sysTable" style="overflow:auto"></div></div></div>
    <div class="card" style="margin-top:16px">
      <div class="hd"><b>Casement &amp; Awning Hardware</b>
@@ -8179,8 +8230,11 @@ const SEC_GROUPS=[
   // structural hardware, NOT aluminium profile cuts, so they're priced instead through their own
   // "Curtain Wall Hardware" table below (DB.rates.curtainWallHardware) — same pattern as
   // Casement/Fixed/Sliding Hardware, except their quantities are engineering-calculated (not a user
-  // Qty Formula) so that table only needs a rate per bracket type per series.
-  ['Curtain Wall',['CW Mullion','CW Transom','Cleat','Cover Plate','Pressure Plate','U-Insert','Vent Sash']],
+  // Qty Formula) so that table only needs a rate per bracket type per series. An openable vent cell's
+  // own sash frame is NOT a Curtain-Wall-specific section — it reuses the ordinary Outer/Shutter
+  // groups above (same tagged parts a plain casement/awning window uses), so there's no separate
+  // "Vent Sash" entry here any more.
+  ['Curtain Wall',['CW Mullion','CW Transom','Cleat','Cover Plate','Pressure Plate','U-Insert']],
 ];
 const ALL_SECTIONS=SEC_GROUPS.flatMap(([,s])=>s);
 // Width options available for system profiles — see sysWidthsList() (defined near widthsFor): this is
@@ -8192,34 +8246,16 @@ function renderSysTable(){
   const parts=DB.rates.systems[sys], fins=SEED.finishes;
   const sysWidths=sysWidthsList();
   // Curtain Wall's own sections (CW Mullion/CW Transom) and Corner Mullion are both Curtain-Wall-family
-  // concepts, and ordinary window sections (Outer/Shutter/Interlock/Divider/Bidding/Net) make no sense
-  // on a Curtain Wall system — so the two sets are mutually exclusive, not just additive: a system
-  // tagged Curtain Wall (via +New System's own prompt, or by hand in DB.rates.systemMeta) sees ONLY
-  // Corner + Curtain Wall; every ordinary system sees everything else, and never those two.
+  // concepts, and ordinary window sections Interlock/Divider/Bidding/Net make no sense on a Curtain
+  // Wall system. Outer/Shutter ARE shown for Curtain-Wall-tagged systems too (not hidden like the rest
+  // of the ordinary-window groups): a Curtain Wall window's openable vents (casement/awning cells) are
+  // priced through these same Outer/Shutter sections, same tagged parts/rates as any ordinary
+  // casement/awning window — see calcCurtainWallWindow's per-vent addCwSec('Outer'/'Shutter',...).
   const sysIsCurtainWall=(customSystemMeta(sys).wtypes||[]).includes('curtainwall');
-  // Stick/Captured curtain wall caps the glass with a Cover Plate + Pressure Plate; Structural Glazing
-  // instead caps it with (the same) Cover Plate + a U-Insert. The two are NOT mutually exclusive here
-  // any more: both Pressure Plate and U-Insert stay visible/tickable for every Curtain-Wall-tagged
-  // system, because a system can legitimately be sold either way on different jobs — tag whichever
-  // real part(s) exist for each. Which one actually prices on a given quotation is now decided per
-  // WINDOW on the quotation itself (see the "Curtain Wall Type" field on the Curtain Wall window card,
-  // cwEffectiveType()), not by hiding a checkbox here. This dropdown only sets this system's DEFAULT —
-  // what a new window on this system starts as until the quote overrides it. Defaults to 'stick' for
-  // any curtain-wall system created before this field existed.
-  const cwType=sysIsCurtainWall?(customSystemMeta(sys).curtainWallType||'stick'):null;
   const secGroups=SEC_GROUPS.filter(([grp])=>{
-    const isCwFamily=grp==='Curtain Wall'||grp==='Corner';
+    const isCwFamily=grp==='Curtain Wall'||grp==='Corner'||grp==='Outer'||grp==='Shutter';
     return sysIsCurtainWall?isCwFamily:!isCwFamily;
   });
-  // Stick/Structural Glazing toggle — only shown for a Curtain-Wall-tagged system, right under the
-  // System selector so it's clearly visible and editable at any time (not just at +New System time).
-  const cwTypeEl=document.getElementById('cwTypeRow');
-  if(cwTypeEl) cwTypeEl.innerHTML=sysIsCurtainWall?`<div class="field" style="max-width:360px;margin-bottom:10px">
-    <label>Curtain Wall Type <span class="muted" style="font-weight:400">(default for new windows on this system — can be overridden per window on the quotation)</span></label>
-    <select onchange="setCwSystemType('${jsq(sys)}',this.value)">
-      <option value="stick" ${cwType==='stick'?'selected':''}>Stick / Captured (Cover Plate + Pressure Plate)</option>
-      <option value="structural" ${cwType==='structural'?'selected':''}>Structural Glazing (Cover Plate + U-Insert)</option>
-    </select></div>`:'';
 
   // Width checkboxes per row
   const widthCks=(p,i)=>sysWidths.map(w=>{
@@ -8362,17 +8398,16 @@ function promptAddSystem(){
   // answer has no effect: seriesFor('curtainwall',...) always offers every registered system,
   // ignoring this wtype/thermal scoping entirely). Ask up front and skip straight past both.
   const isCurtainWall=confirm('Is "'+key+'" a Curtain Wall system (structural mullion/transom + bracket hardware, not a sliding/casement/fixed/awning window)?\n\nOK = Yes, Curtain Wall\nCancel = No, it\'s an ordinary window system');
-  let isSliding=false, isThermal=false, cwType='stick';
+  let isSliding=false, isThermal=false;
   if(!isCurtainWall){
     isSliding=confirm('Which window types will "'+key+'" be used for?\n\nOK = Sliding windows\nCancel = Casement / Fixed / Awning (openable) windows');
     isThermal=confirm('Is "'+key+'" a thermal-break system?\n\nOK = Yes, thermal break\nCancel = No, non-thermal');
-  } else {
-    const isStructural=confirm('Is "'+key+'" a Structural Glazing system (capped with Cover Plate + U-Insert)?\n\nOK = Yes, Structural Glazing\nCancel = No, it\'s Stick / Captured (capped with Cover Plate + Pressure Plate)');
-    cwType=isStructural?'structural':'stick';
   }
   DB.rates.systems[key]=[];
   DB.rates.systemMeta=DB.rates.systemMeta||{};
-  DB.rates.systemMeta[key]=isCurtainWall?{thermal:'NO',wtypes:['curtainwall'],curtainWallType:cwType}:{thermal:isThermal?'YES':'NO',wtypes:isSliding?['sliding']:['casement','fixed','awning']};
+  // Stick/Captured vs Structural Glazing is no longer a per-system setting (see cwEffectiveType) — it's
+  // chosen per window on the quotation itself, so a new Curtain Wall system needs no cap-type question.
+  DB.rates.systemMeta[key]=isCurtainWall?{thermal:'NO',wtypes:['curtainwall']}:{thermal:isThermal?'YES':'NO',wtypes:isSliding?['sliding']:['casement','fixed','awning']};
   save();
   toast('System "'+key+'" created — use + Add Part to add profiles');
   renderRates();
