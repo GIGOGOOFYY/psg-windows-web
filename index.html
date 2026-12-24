@@ -4313,6 +4313,10 @@ function customSystemMeta(name){
   if(!DB.rates.systemMeta[name]) DB.rates.systemMeta[name]={thermal:'NO',wtypes:['casement','fixed','awning']};
   return DB.rates.systemMeta[name];
 }
+function setCwSystemType(sys,type){
+  customSystemMeta(sys).curtainWallType=(type==='structural')?'structural':'stick';
+  save(); toast('Saved'); renderSysTable();
+}
 // One-time cleanup: hwSeriesList() (Rates > Casement & Awning / Fixed / Sliding Window Hardware
 // dropdowns) used to build its "is this name a built-in?" check from only the REQUESTED wtype's own
 // seed list, so a built-in series that belongs to a DIFFERENT wtype (e.g. BOX_SLIDING, built into
@@ -7962,6 +7966,7 @@ function renderRates(){
        <button class="sm danger" onclick="promptDelSystem()">Delete System</button>
      </div></div><div class="bd">
      <div class="field" style="max-width:280px"><label>System</label><select id="sysSel" onchange="renderSysTable();if(ERL)restrictRates()">${sysNames.map(s=>`<option>${s}${hasRates(s)?'':' (no rates)'}</option>`).join('')}</select></div>
+     <div id="cwTypeRow"></div>
      <div id="sysTable" style="overflow:auto"></div></div></div>
    <div class="card" style="margin-top:16px">
      <div class="hd"><b>Casement &amp; Awning Hardware</b>
@@ -8063,10 +8068,29 @@ function renderSysTable(){
   // tagged Curtain Wall (via +New System's own prompt, or by hand in DB.rates.systemMeta) sees ONLY
   // Corner + Curtain Wall; every ordinary system sees everything else, and never those two.
   const sysIsCurtainWall=(customSystemMeta(sys).wtypes||[]).includes('curtainwall');
+  // Stick/Captured curtain wall caps the glass with a Cover Plate + Pressure Plate; Structural Glazing
+  // instead caps it with (the same) Cover Plate + a U-Insert — never both pairs on the same system, so
+  // whichever one doesn't apply is hidden from Sections Used entirely rather than left as a checkbox an
+  // admin could tick by mistake. Defaults to 'stick' for any curtain-wall system created before this
+  // field existed (same engineering assumption calcCurtainWallWindow already silently prices under).
+  const cwType=sysIsCurtainWall?(customSystemMeta(sys).curtainWallType||'stick'):null;
   const secGroups=SEC_GROUPS.filter(([grp])=>{
     const isCwFamily=grp==='Curtain Wall'||grp==='Corner';
     return sysIsCurtainWall?isCwFamily:!isCwFamily;
+  }).map(([grp,members])=>{
+    if(grp!=='Curtain Wall') return [grp,members];
+    const hide=cwType==='structural'?'Pressure Plate':'U-Insert';
+    return [grp,members.filter(m=>m!==hide)];
   });
+  // Stick/Structural Glazing toggle — only shown for a Curtain-Wall-tagged system, right under the
+  // System selector so it's clearly visible and editable at any time (not just at +New System time).
+  const cwTypeEl=document.getElementById('cwTypeRow');
+  if(cwTypeEl) cwTypeEl.innerHTML=sysIsCurtainWall?`<div class="field" style="max-width:320px;margin-bottom:10px">
+    <label>Curtain Wall Type</label>
+    <select onchange="setCwSystemType('${jsq(sys)}',this.value)">
+      <option value="stick" ${cwType==='stick'?'selected':''}>Stick / Captured (Cover Plate + Pressure Plate)</option>
+      <option value="structural" ${cwType==='structural'?'selected':''}>Structural Glazing (Cover Plate + U-Insert)</option>
+    </select></div>`:'';
 
   // Width checkboxes per row
   const widthCks=(p,i)=>sysWidths.map(w=>{
@@ -8209,14 +8233,17 @@ function promptAddSystem(){
   // answer has no effect: seriesFor('curtainwall',...) always offers every registered system,
   // ignoring this wtype/thermal scoping entirely). Ask up front and skip straight past both.
   const isCurtainWall=confirm('Is "'+key+'" a Curtain Wall system (structural mullion/transom + bracket hardware, not a sliding/casement/fixed/awning window)?\n\nOK = Yes, Curtain Wall\nCancel = No, it\'s an ordinary window system');
-  let isSliding=false, isThermal=false;
+  let isSliding=false, isThermal=false, cwType='stick';
   if(!isCurtainWall){
     isSliding=confirm('Which window types will "'+key+'" be used for?\n\nOK = Sliding windows\nCancel = Casement / Fixed / Awning (openable) windows');
     isThermal=confirm('Is "'+key+'" a thermal-break system?\n\nOK = Yes, thermal break\nCancel = No, non-thermal');
+  } else {
+    const isStructural=confirm('Is "'+key+'" a Structural Glazing system (capped with Cover Plate + U-Insert)?\n\nOK = Yes, Structural Glazing\nCancel = No, it\'s Stick / Captured (capped with Cover Plate + Pressure Plate)');
+    cwType=isStructural?'structural':'stick';
   }
   DB.rates.systems[key]=[];
   DB.rates.systemMeta=DB.rates.systemMeta||{};
-  DB.rates.systemMeta[key]=isCurtainWall?{thermal:'NO',wtypes:['curtainwall']}:{thermal:isThermal?'YES':'NO',wtypes:isSliding?['sliding']:['casement','fixed','awning']};
+  DB.rates.systemMeta[key]=isCurtainWall?{thermal:'NO',wtypes:['curtainwall'],curtainWallType:cwType}:{thermal:isThermal?'YES':'NO',wtypes:isSliding?['sliding']:['casement','fixed','awning']};
   save();
   toast('System "'+key+'" created — use + Add Part to add profiles');
   renderRates();
