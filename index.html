@@ -5782,10 +5782,35 @@ function prodGroupsCurtainWall(w){
   const zones=cwZonesOf(w);
   const qty=num(w.qty)||1, series=w.series, width=w.width, glazing=w.glazing||'Single';
   const groups=[];
-  const g=(name,part,pieces)=>{ const pf=pieces.filter(p=>p.len>0&&p.cnt>0); if(pf.length) groups.push({name,part,pieces:pf}); };
+  // forcedFt (when set) travels with a group all the way to calcCutPlan/calcBOM's bar-length choice:
+  // a mullion run longer than one stock length is already billed as spliced, at the user's own chosen
+  // Mullion Stock Length (w.cwStockLen — see the splice count in calcCurtainWallWindow), so the actual
+  // cut list/BOM must use that exact bar length too, instead of bestBar's usual free search for
+  // whichever stock length wastes least — otherwise the BOM can show a different (shorter) bar than
+  // what was priced, or silently disagree with its own splice count.
+  const g=(name,part,pieces,forcedFt)=>{ const pf=pieces.filter(p=>p.len>0&&p.cnt>0); if(pf.length) groups.push({name,part,pieces:pf,forcedFt}); };
   const pickFor=(sec)=>pickPart(series,sec,width,(w.picks||{})[sec],glazing,0,null);
   const partOf=(sec)=>{ const p=pickFor(sec); return p?p.part+(p.width?(' '+p.width):''):''; };
   const addTo=(tally,len,cnt)=>{ tally[len]=(tally[len]||0)+cnt; };
+
+  // Same stock-length fallback as calcCurtainWallWindow's splice count (w.cwStockLen, default 20ft) —
+  // every mullion run gets split to match exactly what was priced as spliced.
+  const stockLenFt=Math.max(1,num(w.cwStockLen)||20);
+  const stockLenMm=Math.floor(stockLenFt*FT_MM); // floor, not round/ceil: a split segment must never
+  // land even a fraction of a mm over the bar it's meant to be cut from (bestBar/packBarsAssign compare
+  // against ft*FT_MM unfloored, so flooring here guarantees every segment clears that check).
+  // splitRun: a continuous run longer than one stock length becomes (n-1) full-stock-length segments
+  // plus one shorter remainder, joined by (n-1) splices — exactly the count calcCurtainWallWindow
+  // already bills via Math.ceil(height/stockLenFt)-1. A run that already fits in one bar is untouched.
+  const splitRun=(totalMm)=>{
+    if(totalMm<=0) return [];
+    if(totalMm<=stockLenMm) return [Math.ceil(totalMm)];
+    const n=Math.ceil(totalMm/stockLenMm);
+    const segs=[]; let remaining=totalMm;
+    for(let i=0;i<n-1;i++){ segs.push(stockLenMm); remaining-=stockLenMm; }
+    segs.push(Math.ceil(Math.max(0,remaining)));
+    return segs;
+  };
 
   const mullionTally={}, transomTally={}, coverTally={}, pressureOrUTally={}, cleatTally={}, outerTally={}, shutterTally={};
   let totalTransomSegCount=0;
@@ -5800,11 +5825,13 @@ function prodGroupsCurtainWall(w){
     totalTransomSegCount+=transomSegCount;
 
     // CW Mullion / Cover Plate / Pressure Plate-or-U-Insert: each vertical mullion is cut to the
-    // height of the taller adjacent column — pooled by exact length across all zones.
+    // height of the taller adjacent column, then split at stockLenFt intervals (see splitRun above) so
+    // a tall or multi-zone mullion run never emits a single piece longer than the stock it'll actually
+    // be cut from — pooled by exact length across all zones.
     for(let mi=0;mi<mullionCount;mi++){
       const lh=mi>0?colHtsMm[mi-1]:0; const rh=mi<nCols?colHtsMm[mi]:0;
-      const len=Math.ceil(Math.max(lh,rh));
-      addTo(mullionTally,len,1); addTo(coverTally,len,1); addTo(pressureOrUTally,len,1);
+      const fullLen=Math.max(lh,rh);
+      splitRun(fullLen).forEach(seg=>{ addTo(mullionTally,seg,1); addTo(coverTally,seg,1); addTo(pressureOrUTally,seg,1); });
     }
     addTo(transomTally,Math.ceil(widthMm),lineCount);
     addTo(coverTally,Math.ceil(widthMm),lineCount);
@@ -5824,10 +5851,10 @@ function prodGroupsCurtainWall(w){
   addTo(cleatTally,51,totalTransomSegCount);
 
   const toPieces=t=>Object.keys(t).map(l=>({len:+l,cnt:t[l]*qty}));
-  if(series&&hasSection(series,'CW Mullion',null)) g('CW Mullion',partOf('CW Mullion'),toPieces(mullionTally));
+  if(series&&hasSection(series,'CW Mullion',null)) g('CW Mullion',partOf('CW Mullion'),toPieces(mullionTally),stockLenFt);
   if(series&&hasSection(series,'CW Transom',null)) g('CW Transom',partOf('CW Transom'),toPieces(transomTally));
-  if(series&&hasSection(series,'Cover Plate',null)) g('Cover Plate',partOf('Cover Plate'),toPieces(coverTally));
-  if(series&&hasSection(series,capSec,null)) g(capSec,partOf(capSec),toPieces(pressureOrUTally));
+  if(series&&hasSection(series,'Cover Plate',null)) g('Cover Plate',partOf('Cover Plate'),toPieces(coverTally),stockLenFt);
+  if(series&&hasSection(series,capSec,null)) g(capSec,partOf(capSec),toPieces(pressureOrUTally),stockLenFt);
   if(series&&hasSection(series,'Cleat',null)) g('Cleat',partOf('Cleat'),toPieces(cleatTally));
   if(series&&hasSection(series,'Outer',null)) g('Outer',partOf('Outer'),toPieces(outerTally));
   if(series&&hasSection(series,'Shutter',null)) g('Shutter',partOf('Shutter'),toPieces(shutterTally));
@@ -6197,6 +6224,13 @@ function calcCutPlan(q){
       const series=gr.series||w.series;
       const key=series+'|'+gr.part;
       if(!pool[key]) pool[key]={series,profile:gr.part,sectionName:gr.name,items:[]};
+      // gr.forcedFt (curtain wall CW Mullion/Cover Plate/Pressure Plate/U-Insert only — see
+      // prodGroupsCurtainWall) is the window's own selected Mullion Stock Length: its splice count was
+      // already priced against exactly that length, so the cut list must use that same bar length
+      // rather than bestBar's usual free search. Pooled across windows/zones that may have chosen
+      // different lengths for the same profile+series, keep the LARGEST: every piece generated for a
+      // shorter selection is still short enough to fit a longer bar (never the reverse).
+      if(gr.forcedFt) pool[key].forcedFt=Math.max(pool[key].forcedFt||0,gr.forcedFt);
       // p.tags (set by prodGroups' gT/g-with-tags) gives each physical unit of this {len,cnt} entry its
       // own production-floor instance label (e.g. "H1","S2W1"); pieces without tags (catalogue-grid
       // Divider/Bidding overrides, generic custom-formula sections) fall back to the plain window label.
@@ -6227,13 +6261,16 @@ function calcCutPlan(q){
       if(shortfall.length){
         const lenCounts={}; shortfall.forEach(it=>{ lenCounts[it.len]=(lenCounts[it.len]||0)+1; });
         const pieces=Object.entries(lenCounts).map(([len,cnt])=>({len:+len,cnt}));
-        shortfallSuggestion=bestBar(pieces,grp.series);
+        shortfallSuggestion=bestBar(pieces,grp.series,grp.forcedFt||undefined);
       }
     } else {
-      // Auto: unchanged from before — free search over every candidate stock length, unlimited supply.
+      // Auto: free search over every candidate stock length, unlimited supply — UNLESS this profile
+      // carries a forcedFt (curtain wall mullion-type section), in which case the window's own chosen
+      // Mullion Stock Length is used as-is rather than searched for, so the cut list always matches what
+      // was priced (see the forcedFt comment above, and prodGroupsCurtainWall).
       const lenCounts={}; grp.items.forEach(it=>{ lenCounts[it.len]=(lenCounts[it.len]||0)+1; });
       const pieces=Object.entries(lenCounts).map(([len,cnt])=>({len:+len,cnt}));
-      const bb=bestBar(pieces,grp.series);
+      const bb=bestBar(pieces,grp.series,grp.forcedFt||undefined);
       const bins=bb.barMm?packBarsAssign(grp.items,bb.barMm):[];
       bars=bins.map((b,bi)=>{ const usedMm=b.items.reduce((s,it)=>s+it.len,0), wasteMm=bb.barMm-usedMm;
         return {index:bi+1,barFt:bb.ft,items:b.items,usedMm,wasteMm,wastePct:bb.barMm?wasteMm/bb.barMm*100:0}; });
