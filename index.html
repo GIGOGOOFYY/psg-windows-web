@@ -5493,6 +5493,22 @@ function calcCurtainWallWindow(w){
   // Plate/Pressure Plate it's NOT a full-length run alongside each member: only a short 2" stub is cut
   // at each transom segment, one per segment. 2" = 2/12 ft.
   addCwSec('Cleat','Cleat',transomSegCount*(2/12));
+  // Openable vents: w.cwVents (keyed 'row_col', same true indices cwRows()/cwCols() use) flags which
+  // module cells are a casement or awning vent instead of fixed glass — see cwBodyHTML's "Openable
+  // vents" picker and dsGeometry's ventTypeGrid (drives the swing-symbol drawn on the elevation). The
+  // vent's own frame/sash is priced as its own aluminium section ("Vent Sash") sized to that cell's
+  // actual perimeter — a 1×1 awning vent needs far less sash than a 2×3 one, so it can't be a flat
+  // per-vent rate the way hardware below is. Handle/hinge hardware for these vents is priced through
+  // the ordinary Curtain Wall Hardware table using the casement_vent_count/awning_vent_count/
+  // vent_count keywords below, same as every other bracket/connector.
+  const cwVents=w.cwVents||{};
+  let casementVentCount=0, awningVentCount=0, ventPerimeterFt=0;
+  cols.forEach((colW,ci)=>{ rows.forEach((rowH,ri)=>{
+    const t=cwVents[ri+'_'+ci];
+    if(t==='casement') casementVentCount++; else if(t==='awning') awningVentCount++; else return;
+    ventPerimeterFt+=2*((colW/FT_MM)+(rowH/FT_MM));
+  }); });
+  addCwSec('Vent Sash','Vent Sash',ventPerimeterFt);
   const aluminium=sec.reduce((s,x)=>s+x.amount,0);
   // Bracket/connector hardware is priced per piece through its own fully-editable Curtain Wall
   // Hardware table (DB.rates.curtainWallHardware[series] = [{name,qty,unit,rate}]), not through the
@@ -5515,6 +5531,10 @@ function calcCurtainWallWindow(w){
     slab_count:mullionCount*slabLineCount,
     outer_height:OH,
     outer_width:OW,
+    casement_vent_count:casementVentCount,
+    awning_vent_count:awningVentCount,
+    vent_count:casementVentCount+awningVentCount,
+    vent_perimeter_ft:ventPerimeterFt,
   };
   // Normalizes any spelling of a row's name down to the same snake_case key: splits camelCase/
   // PascalCase boundaries first (so "CornerBracket", typed as one run-together word with no space,
@@ -5628,6 +5648,22 @@ function prodGroupsCurtainWall(w){
   // single-length cut-list entry rather than following the Cover Plate/Pressure Plate pattern above.
   const transomSegCount=nCols*lineCount;
   if(series&&hasSection(series,'Cleat',null)) g('Cleat',partOf('Cleat'),[{len:51,cnt:transomSegCount*qty}]);
+  // Vent Sash: each flagged cell's own 4 sash sides (2 of its width, 2 of its height), pooled by exact
+  // length across every vent so identical-size vents consolidate into one cut-list line instead of one
+  // per vent. Lengths vary cell-to-cell (unlike Cleat's fixed 2"), so this can't reuse the g() helper's
+  // simple two-length shape above — it has to build its own length→count tally first.
+  if(series&&hasSection(series,'Vent Sash',null)){
+    const cwVents=w.cwVents||{};
+    const tally={};
+    cols.forEach((colW,ci)=>{ rows.forEach((rowH,ri)=>{
+      const t=cwVents[ri+'_'+ci];
+      if(t!=='casement'&&t!=='awning') return;
+      const lw=Math.ceil(colW), lh=Math.ceil(rowH);
+      tally[lw]=(tally[lw]||0)+2; tally[lh]=(tally[lh]||0)+2;
+    }); });
+    const pieces=Object.keys(tally).map(len=>({len:+len,cnt:tally[len]*qty}));
+    if(pieces.length) g('Vent Sash',partOf('Vent Sash'),pieces);
+  }
   return groups;
 }
 function prodGroups(w){
@@ -6576,6 +6612,13 @@ function cwDelRow(id,idx){ const w=findWinObj(id); if((w.cwRows||[]).length<=1) 
 function cwSetRow(id,idx,val){ const w=findWinObj(id); w.cwRows=w.cwRows||[]; w.cwRows[idx]=w.cwRows[idx]||{}; w.cwRows[idx].h=num(val)||0; save(); cloudSaveQuote(curr()); const r=calcWindow(w),wr=document.getElementById('wr_'+id); if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); } }
 function cwSetSlab(id,lineIdx,checked){ const w=findWinObj(id); const n=cwRows(w).length+1; w.cwSlabs=cwSlabLines(w); w.cwSlabs[lineIdx]=!!checked; cwRefresh(id); }
 function cwSetSlabHt(id,lineIdx,val){ const w=findWinObj(id); w.cwSlabHt=w.cwSlabHt||{}; w.cwSlabHt[lineIdx]=num(val)||''; save(); cloudSaveQuote(curr()); }
+// cwSetVent: flags module cell (row,col) — true underlying indices, same as cwRows()/cwCols() — as a
+// casement/awning vent ('' clears back to fixed glass). Read by calcCurtainWallWindow (Vent Sash
+// section + hardware keywords) and dsGeometry's ventTypeGrid (elevation swing-symbol).
+function cwSetVent(id,r,c,type){ const w=findWinObj(id); w.cwVents=w.cwVents||{}; const k=r+'_'+c;
+  if(type) w.cwVents[k]=type; else delete w.cwVents[k];
+  cwRefresh(id);
+}
 function cwBodyHTML(w){
   const r=calcWindow(w), fin=!!(curr()&&curr().status==='final');
   const bind=`oninput="upd('${w.id}',this)" onchange="upd('${w.id}',this)"`;
@@ -6641,6 +6684,21 @@ function cwBodyHTML(w){
       <div class="row" style="flex-wrap:wrap;gap:10px">
         ${slabs.map((s,li)=>`<div class="field" style="min-width:160px"><label><input type="checkbox" ${s?'checked':''} onchange="cwSetSlab('${w.id}',${li},this.checked)" style="width:auto;margin-right:6px">${li===0?'Head (top edge)':(li===slabs.length-1?'Sill (bottom edge)':'Transom line '+li)}</label>
           ${s?`<input type="number" min="0" placeholder="Slab-to-slab height (mm)" value="${((w.cwSlabHt||{})[li])||''}" onchange="cwSetSlabHt('${w.id}',${li},this.value)" style="margin-top:4px">`:''}</div>`).join('')}
+      </div>
+      <div style="margin:14px 0 6px"><b style="font-size:12.5px">Openable vents</b> <span class="muted" style="font-size:11.5px">— mark any module cell as a casement or awning vent instead of fixed glass. Each vent's sash is priced as its own "Vent Sash" aluminium section (pick the actual profile under Rates → Sections Used), sized to that cell's own perimeter; vent handles/hinges price through Curtain Wall Hardware using the casement_vent_count/awning_vent_count/vent_count keywords.</span></div>
+      <div class="row" style="flex-wrap:wrap;gap:8px">
+        ${rows.map((rr,ri)=>ri).slice().reverse().map(ri=>cols.map((cc,ci)=>{
+          // Same bottom-to-top row numbering as the Rows boxes above (R${rows.length-ri}), left-to-
+          // right columns (C${ci+1}) — ri/ci are the TRUE underlying indices used as the storage key, so
+          // this stays correct no matter how the boxes are visually ordered.
+          const t=(w.cwVents||{})[ri+'_'+ci]||'';
+          return `<div style="display:flex;align-items:center;gap:4px"><span class="muted" style="font-size:11px">C${ci+1}·R${rows.length-ri}</span>
+            <select onchange="cwSetVent('${w.id}',${ri},${ci},this.value)" style="font-size:12px">
+              <option value="" ${t===''?'selected':''}>Fixed</option>
+              <option value="casement" ${t==='casement'?'selected':''}>Casement</option>
+              <option value="awning" ${t==='awning'?'selected':''}>Awning</option>
+            </select></div>`;
+        }).join('')).join('')}
       </div>
     </div></div>
    <div class="bd-wrap">${breakdownHTML(r,w.id)}</div>`;
@@ -8091,7 +8149,7 @@ const SEC_GROUPS=[
   // "Curtain Wall Hardware" table below (DB.rates.curtainWallHardware) — same pattern as
   // Casement/Fixed/Sliding Hardware, except their quantities are engineering-calculated (not a user
   // Qty Formula) so that table only needs a rate per bracket type per series.
-  ['Curtain Wall',['CW Mullion','CW Transom','Cleat','Cover Plate','Pressure Plate','U-Insert']],
+  ['Curtain Wall',['CW Mullion','CW Transom','Cleat','Cover Plate','Pressure Plate','U-Insert','Vent Sash']],
 ];
 const ALL_SECTIONS=SEC_GROUPS.flatMap(([,s])=>s);
 // Width options available for system profiles — see sysWidthsList() (defined near widthsFor): this is
@@ -9036,7 +9094,25 @@ function dsGeometry(w){
 
   const nCols=colsMm.length, nRows=rowsMm.length;
   const openableGrid=[];
-  if(wtype==='fixed'){
+  // ventTypeGrid: curtain-wall-only — which cells are casement/awning vents, so elevationSVG can draw
+  // the right swing symbol per cell (a curtain wall's "open" cells aren't a simple count like every
+  // other wtype; each module can be individually marked a vent via w.cwVents, keyed 'row_col' using the
+  // SAME true row/col index cwRows()/cwCols() use — see calcCurtainWallWindow/prodGroupsCurtainWall,
+  // which read the identical w.cwVents map for pricing/cut-list).
+  let ventTypeGrid=null;
+  if(wtype==='curtainwall'){
+    const vents=w.cwVents||{};
+    ventTypeGrid=[];
+    for(let r=0;r<nRows;r++){
+      const orow=[], trow=[];
+      for(let c=0;c<nCols;c++){
+        const t=vents[r+'_'+c];
+        const isVent=(t==='casement'||t==='awning');
+        orow.push(isVent); trow.push(isVent?t:null);
+      }
+      openableGrid.push(orow); ventTypeGrid.push(trow);
+    }
+  } else if(wtype==='fixed'){
     for(let r=0;r<nRows;r++) openableGrid.push(Array.from({length:nCols},()=>false));
   } else if(isSlidingLike){
     for(let r=0;r<nRows;r++) openableGrid.push(Array.from({length:nCols},()=>r===nRows-1));
@@ -9051,7 +9127,7 @@ function dsGeometry(w){
   // a 2-track slider is typically 1 handle, a 3-track 2 handles, and so on, already encoded per
   // code. The Design Summary drawing should show exactly that many handles, not one per panel.
   const handleQty=wtype==='curtainwall'?0:((w.handleQty===0||w.handleQty==='0')?0:(num(w.handleQty)||(cat&&cat.handleQty!=null?num(cat.handleQty):1)));
-  return {wMm,hMm,colsMm,rowsMm,colsTotalMm,rowsTotalMm,nCols,nRows,wtype,openableGrid,isSlidingLike,columns,rows,grid,outsideView,openingData,handleQty};
+  return {wMm,hMm,colsMm,rowsMm,colsTotalMm,rowsTotalMm,nCols,nRows,wtype,openableGrid,ventTypeGrid,isSlidingLike,columns,rows,grid,outsideView,openingData,handleQty};
 }
 // Which sliding-column indices (0-based, left to right) get a handle glyph when only `handleQty`
 // of the `nCols` panels actually carry hardware. Handles sit on the sashes nearest the center
@@ -9148,7 +9224,7 @@ function elevationSVG(geo,iW,iH){
       ${cells}${dividers}
     </svg>`;
   }
-  const {colsMm,rowsMm,openableGrid}=geo;
+  const {colsMm,rowsMm,openableGrid,ventTypeGrid}=geo;
   const colTot=geo.colsTotalMm||geo.wMm||1, rowTot=geo.rowsTotalMm||geo.hMm||1;
   const colPx=[]; { let acc=0; colsMm.forEach(mmv=>{ const cw=Math.max(1,Math.round(iW*mmv/colTot)); colPx.push({x0:acc,w:cw}); acc+=cw; });
     if(colPx.length){ const last=colPx[colPx.length-1]; last.w=Math.max(1,last.w+(iW-acc)); } }
@@ -9165,8 +9241,12 @@ function elevationSVG(geo,iW,iH){
       const inset=1.5;
       const ix=x0+inset, iy=y0+inset, icw=Math.max(1,cw-2*inset), ich=Math.max(1,ch-2*inset);
       const showHandle=slideHandleCols ? slideHandleCols.has(c) : true;
+      // A curtain wall mixes fixed cells with individually-flagged casement/awning vents, so the swing
+      // symbol must be picked per cell (ventTypeGrid) rather than from the window's one overall wtype —
+      // every other wtype has no ventTypeGrid and falls back to the old single-wtype behaviour.
+      const cellType=(ventTypeGrid&&ventTypeGrid[r]&&ventTypeGrid[r][c])||wtype;
       cells+=`<rect x="${ix}" y="${iy}" width="${icw}" height="${ich}" fill="${cellFillColor(open)}" stroke="none"/>`;
-      cells+=cellGlyphMarkup(ix,iy,icw,ich,open,wtype,c,outsideView,showHandle,colPx.length);
+      cells+=cellGlyphMarkup(ix,iy,icw,ich,open,cellType,c,outsideView,showHandle,colPx.length);
     }
   }
   let dividers='';
