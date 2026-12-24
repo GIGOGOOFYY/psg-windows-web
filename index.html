@@ -4642,7 +4642,18 @@ function designSections(w,series){ const {des,g}=resolveG(w,series);
     bidding,netting:evalExpr(des.netting,g,series),shutter:evalExpr(des.shutter,g,series)}; }
 function dimsOf(w){
   if((w.wtype||'casement')==='curtainwall'){
-    const widthMm=cwCols(w).reduce((a,b)=>a+b,0), heightMm=cwRows(w).reduce((a,b)=>a+b,0);
+    // Zone-aware + raking-aware: bounding width is the widest zone (its own offsetX + width); bounding
+    // height is every zone's own tallest column stacked bottom to top. A plain row-sum here (ignoring
+    // per-column raking overrides and zone stacking) is what previously made the Design Summary's
+    // printed dimensions wrong whenever a window used raking or more than one zone.
+    const zones=cwZonesOf(w);
+    let widthMm=0, heightMm=0;
+    zones.forEach(z=>{
+      const zc=zCols(z), zr=zRows(z), ztc=zTopCuts(z);
+      const zColHts=zc.map((_,ci)=>cwColHeight(zr,ztc,ci));
+      widthMm=Math.max(widthMm, zOffsetX(z)+zc.reduce((a,b)=>a+b,0));
+      heightMm+=Math.max(...zColHts);
+    });
     const OH=heightMm/FT_MM, OW=widthMm/FT_MM;
     return {OH,OW,SH:OH,SW:OW};
   }
@@ -5469,6 +5480,39 @@ function cwEffTopH(rows,topCuts,ci){ const c=topCuts[ci]; return (c>0)?c:rows[0]
 function cwColHeight(rows,topCuts,ci){
   let h=0; for(let ri=0;ri<rows.length;ri++) h+=(ri===0?cwEffTopH(rows,topCuts,ci):rows[ri]); return h;
 }
+// --- Curtain Wall Zones: stacked row-bands, each with its OWN column layout -----------------------
+// A single cwCols/cwRows grid forces every row in the window to share the same columns. A zone is
+// one complete grid (cols+rows+slabs+vents+raking — the exact same shape a non-zoned window already
+// stores at the top level), stacked with other zones to build an elevation where the column count or
+// spacing genuinely changes partway up (e.g. a wide multi-column base with a narrower band of floors
+// above it, set on its own column layout) — something one shared grid cannot represent.
+//
+// w.cwZones, when present and non-empty, is an array of zone objects ordered BOTTOM TO TOP (index 0
+// = lowest band, last = highest) — the same bottom-to-top convention the Rows editor already uses.
+// Each zone: {cols:[{w}], rows:[{h}], slabs:[bool], slabHt:{}, vents:{}, topCut:[], offsetX}.
+// offsetX (mm) shifts that zone's left edge relative to the overall drawing's left edge (0 = flush
+// left) — needed when a narrower zone doesn't span the full width of the zone below it.
+//
+// cwZonesOf(w) is the ONE place pricing/production/drawing reads zones from. A window with no
+// w.cwZones (every curtain wall quoted before this feature existed, and any new one that never
+// clicks "+ Add Zone") gets back a single synthesized zone built from its existing top-level fields,
+// offsetX 0, spanning the whole width — so the zone-aware pipeline below collapses to EXACTLY the
+// original single-grid math whenever zones aren't in use.
+function cwZonesOf(w){
+  if(Array.isArray(w.cwZones)&&w.cwZones.length) return w.cwZones;
+  return [{cols:w.cwCols,rows:w.cwRows,slabs:w.cwSlabs,slabHt:w.cwSlabHt,vents:w.cwVents,topCut:w.cwTopCut,offsetX:0}];
+}
+function zCols(z){ const a=((z&&z.cols)||[]).map(c=>Math.max(1,num(c.w)||0)); return a.length?a:[1000]; }
+function zRows(z){ const a=((z&&z.rows)||[]).map(r=>Math.max(1,num(r.h)||0)); return a.length?a:[1000]; }
+function zTopCuts(z){ return ((z&&z.topCut)||[]).map(v=>num(v)||0); }
+function zOffsetX(z){ return Math.max(0,num(z&&z.offsetX)||0); }
+// Mirrors cwSlabLines(w) exactly, scoped to one zone.
+function zSlabLines(z){
+  const n=zRows(z).length+1, src=(z&&z.slabs)||[];
+  const out=[];
+  for(let i=0;i<n;i++){ out.push(i<src.length?!!src[i]:(i===0?false:true)); }
+  return out;
+}
 // evalVentHwQty: a standalone copy of calcWindow's own qty-formula grammar (keyword[*multiplier] terms
 // summed with +/- signs, plus the "<keyword><op><number>?<true>:<false>" conditional form), but taking
 // a plain {keyword:value} lookup instead of closures over one window's OH/OW/etc — so it can be run
@@ -5512,122 +5556,130 @@ function evalVentHwQty(qty,kw){
   return matchedAny?total:(num(s)||0);
 }
 function calcCurtainWallWindow(w){
-  const cols=cwCols(w), rows=cwRows(w);
-  const topCuts=cwTopCuts(w);
-  const nCols=cols.length, nRows=rows.length, mullionCount=nCols+1, lineCount=nRows+1;
-  const transomSegCount=nCols*lineCount;
-  const widthMm=cols.reduce((a,b)=>a+b,0);
-  // Per-column heights (mm) and the max among them — for raking, columns have different heights
-  const colHtsMm=cols.map((_,ci)=>cwColHeight(rows,topCuts,ci));
-  const maxColHtMm=Math.max(...colHtsMm);
-  const heightMm=maxColHtMm;
-  const OW=widthMm/FT_MM, OH=maxColHtMm/FT_MM;
-  // Raking area: sum of per-column rectangles (colW × colH), not simply OW×OH
-  const area=cols.reduce((s,cw,ci)=>s+(cw/FT_MM)*(colHtsMm[ci]/FT_MM),0);
+  // Zone-aware: a window is either one implicit zone (every pre-zones curtain wall, and any new one
+  // that never adds a zone — cwZonesOf synthesizes this transparently, see its comment) or several
+  // zones stacked bottom-to-top, each with its own column/row grid. Every quantity below is computed
+  // PER ZONE using the exact same per-zone math a single-grid window always used, then accumulated —
+  // so a window with one zone reduces to identical figures to before zones existed.
+  const zones=cwZonesOf(w);
   const series=w.series, width=w.width, finish=w.finish||'Natural', glazing=w.glazing||'Single';
   const sec=[],hw=[];
+  // addCwSec MERGES by label: called once per zone per section, so a section appearing in more than
+  // one zone (e.g. "CW Mullion" in both a wide base zone and a narrower zone above it) accumulates
+  // into ONE combined line (total rft, total amount) — same one-line-per-section look a single-grid
+  // window always had, never a duplicate line per zone.
   const addCwSec=(label,section,lengthFt)=>{
     if(lengthFt<=0||!series||!hasSection(series,section,null)) return;
     const options=partsFor(series,section,width,glazing,0,null).map(p=>p.part);
     const part=pickPart(series,section,width,(w.picks||{})[section],glazing,0,null);
     const rate=partRate(part,finish);
-    sec.push({label,section,options,part:part?part.part:'—',width:part?part.width:'',length:+lengthFt.toFixed(2),unit:'rft',rate,amount:lengthFt*rate});
+    const existing=sec.find(s=>s.label===label);
+    if(existing){ existing.length=+(existing.length+lengthFt).toFixed(2); existing.amount=+(existing.length*rate).toFixed(2); }
+    else sec.push({label,section,options,part:part?part.part:'—',width:part?part.width:'',length:+lengthFt.toFixed(2),unit:'rft',rate,amount:lengthFt*rate});
   };
-  // Each vertical mullion's height is the taller of the two columns it borders (edge mullions use the
-  // single adjacent column's height). Sum all mullion heights for the total CW Mullion run.
-  let mullionRunFt=0;
-  for(let mi=0;mi<mullionCount;mi++){
-    const leftH=mi>0?colHtsMm[mi-1]:0;
-    const rightH=mi<nCols?colHtsMm[mi]:0;
-    mullionRunFt+=Math.max(leftH,rightH)/FT_MM;
-  }
-  addCwSec('CW Mullion','CW Mullion',mullionRunFt);
-  addCwSec('CW Transom','CW Transom',lineCount*OW);
-  // Cover Plate / Pressure Plate (stick-type) and U-Insert (structural glazing) all run the full
-  // length of EVERY mullion and transom, same as the structural box section itself — one piece
-  // alongside each vertical member, one alongside each horizontal member — so each gets the combined
-  // mullion-run + transom-run total, same silent-zero-until-configured behaviour as every other CW
-  // section: leave it untagged (no Part ticked for that section under this series) and it's simply
-  // skipped, so a Stick-type project tags Cover Plate + Pressure Plate and leaves U-Insert alone,
-  // while a Structural Glazing project tags Cover Plate + U-Insert and leaves Pressure Plate alone.
-  const memberRunFt=mullionRunFt+lineCount*OW;
-  addCwSec('Cover Plate','Cover Plate',memberRunFt);
-  // Only ONE of Pressure Plate (stick/captured) / U-Insert (structural glazing) ever prices on a given
-  // window — which one is decided by cwEffectiveType(w) (the per-window override picked on the
-  // quotation, falling back to the system's Rates-page default), not by which sections happen to be
-  // tagged in Rates. This lets a system have BOTH parts tagged (for systems sold either way) without
-  // double-pricing: the untagged-or-wrong-type one is simply never added.
+  const stockLenFt=Math.max(1,num(w.cwStockLen)||20);
   const cwCapType=cwEffectiveType(w);
+  const dblG=glazing==='Double';
+
+  let totalArea=0, totalWidthMm=0, totalHeightMm=0, totalCellCount=0;
+  let mullionRunFt=0, transomRunFt=0, totalTransomSegCount=0, totalMullionCount=0, totalLineCount=0;
+  let totalSplices=0, slabCountAccum=0, sumOuterPerimFt=0;
+  let casementVentCount=0, awningVentCount=0, ventPerimeterFt=0, dblGPerimFt=0;
+
+  zones.forEach(z=>{
+    const cols=zCols(z), rows=zRows(z), topCuts=zTopCuts(z);
+    const nCols=cols.length, nRows=rows.length, mullionCount=nCols+1, lineCount=nRows+1;
+    const transomSegCount=nCols*lineCount;
+    const widthMm=cols.reduce((a,b)=>a+b,0);
+    // Per-column heights (mm) and the max among them — for raking, columns have different heights
+    const colHtsMm=cols.map((_,ci)=>cwColHeight(rows,topCuts,ci));
+    const maxColHtMm=Math.max(...colHtsMm);
+    const OWz=widthMm/FT_MM, OHz=maxColHtMm/FT_MM;
+    // Raking area: sum of per-column rectangles (colW × colH), not simply OWz×OHz
+    const areaZ=cols.reduce((s,cwv,ci)=>s+(cwv/FT_MM)*(colHtsMm[ci]/FT_MM),0);
+    totalArea+=areaZ; totalCellCount+=nCols*nRows;
+    totalWidthMm=Math.max(totalWidthMm, zOffsetX(z)+widthMm);
+    totalHeightMm+=maxColHtMm;
+    sumOuterPerimFt+=2*(OHz+OWz);
+
+    // Each vertical mullion's height is the taller of the two columns it borders (edge mullions use
+    // the single adjacent column's height). Sum all mullion heights for this zone's CW Mullion run.
+    let zMullionRunFt=0;
+    for(let mi=0;mi<mullionCount;mi++){
+      const leftH=mi>0?colHtsMm[mi-1]:0;
+      const rightH=mi<nCols?colHtsMm[mi]:0;
+      zMullionRunFt+=Math.max(leftH,rightH)/FT_MM;
+    }
+    mullionRunFt+=zMullionRunFt;
+    addCwSec('CW Mullion','CW Mullion',zMullionRunFt);
+    const zTransomRunFt=lineCount*OWz;
+    transomRunFt+=zTransomRunFt;
+    addCwSec('CW Transom','CW Transom',zTransomRunFt);
+    totalMullionCount+=mullionCount; totalLineCount+=lineCount; totalTransomSegCount+=transomSegCount;
+
+    // Per-mullion splice count — each mullion has its own height (raking/zones), so total splices summed
+    for(let mi=0;mi<mullionCount;mi++){
+      const mh=(mi>0?colHtsMm[mi-1]:0); const mr=(mi<nCols?colHtsMm[mi]:0);
+      totalSplices+=Math.max(0,Math.ceil((Math.max(mh,mr)/FT_MM)/stockLenFt)-1);
+    }
+    // D2 anchor-bracket count is mullions × slab-flagged lines WITHIN this zone — each zone has its
+    // own slab-line set, so this must be computed per zone and summed, not multiplied globally.
+    slabCountAccum+=mullionCount*zSlabLines(z).filter(Boolean).length;
+
+    // Openable vents — w.cwVents moved to this zone's own z.vents, same 'row_col' true-index keying.
+    const zVents=z.vents||{};
+    cols.forEach((colW,ci)=>{ rows.forEach((rowH,ri)=>{
+      const t=zVents[ri+'_'+ci];
+      if(t!=='casement'&&t!=='awning') return;
+      if(t==='casement') casementVentCount++; else awningVentCount++;
+      const effH=ri===0?cwEffTopH(rows,topCuts,ci):rowH;
+      const vOW=colW/FT_MM, vOH=effH/FT_MM, vPerim=2*(vOW+vOH), vArea=vOW*vOH;
+      ventPerimeterFt+=vPerim;
+      const vKw={outer_perim:vPerim,shutter_perim:vPerim,outer_area:vArea,shutter_area:vArea,
+        outer_height:vOH,outer_width:vOW,shutter_height:vOH,shutter_width:vOW,shutter_count:1,
+        net_perim:0,net_area:0,net_height:0,net_width:0,net_count:0,hinge_qty:0,divider_qty:0,
+        height_step:0,width_step:0,fixed_perim:0};
+      ((DB.rates.casementHardware||{})[series]||[]).forEach(item=>{
+        const q=evalVentHwQty(item.qty,vKw), rate=num(item.rate)||0;
+        if(q>0) hw.push({label:(item.name||'')+' ('+(t==='casement'?'Casement':'Awning')+' vent C'+(ci+1)+'·R'+(rows.length-ri)+')',qty:+q.toFixed(2),rate,unit:item.unit||'pc',amount:q*rate,note:''});
+      });
+    }); });
+
+    if(dblG){
+      rows.forEach((rh,ri)=>cols.forEach((cwv,ci)=>{ const h=ri===0?cwEffTopH(rows,topCuts,ci):rh; dblGPerimFt+=2*((cwv/FT_MM)+(h/FT_MM)); }));
+    }
+  });
+
+  // Cover Plate / Pressure Plate (stick-type) and U-Insert (structural glazing) all run the full
+  // length of EVERY mullion and transom, same as the structural box section itself — combined
+  // mullion-run + transom-run total across ALL zones, same silent-zero-until-configured behaviour as
+  // every other CW section.
+  const memberRunFt=mullionRunFt+transomRunFt;
+  addCwSec('Cover Plate','Cover Plate',memberRunFt);
   if(cwCapType==='stick') addCwSec('Pressure Plate','Pressure Plate',memberRunFt);
   if(cwCapType==='structural') addCwSec('U-Insert','U-Insert',memberRunFt);
-  // Cleat is a genuine aluminium cut (CW2H small / CW1A LN "Big Cleat 2" / CW2G very-big, etc. — pick
-  // whichever this system uses, same multi-part dropdown as any other section), but unlike Cover
-  // Plate/Pressure Plate it's NOT a full-length run alongside each member: only a short 2" stub is cut
-  // at each transom segment, one per segment. 2" = 2/12 ft.
-  addCwSec('Cleat','Cleat',transomSegCount*(2/12));
-  // Openable vents: w.cwVents (keyed 'row_col', same true indices cwRows()/cwCols() use) flags which
-  // module cells are a casement or awning vent instead of fixed glass — see cwBodyHTML's "Openable
-  // vents" picker and dsGeometry's ventTypeGrid (drives the swing-symbol drawn on the elevation). Each
-  // flagged cell is priced as its own tiny standalone casement/awning window: its own Outer frame +
-  // Shutter sash aluminium (the SAME Outer/Shutter sections an ordinary window uses), plus its own
-  // hardware/accessories pulled from the SAME admin-configured "Casement & Awning Hardware" table
-  // (DB.rates.casementHardware[series]) an ordinary casement/awning window already uses — evaluated
-  // per vent via evalVentHwQty using that vent's own perimeter/area (shutter_count fixed at 1 per
-  // vent). Outer/Shutter aluminium is pooled into ONE line each for the whole window (total rft, total
-  // amount) rather than one line per vent — a window with many same-size vents was printing the exact
-  // same "Outer ... / Shutter ..." line over and over, which read as a mistake rather than a cut list.
-  // Hardware stays broken out per vent below (NOT pooled), since each vent's own hardware cost is
-  // useful to see individually and formulas can give different vents different quantities.
-  const cwVents=w.cwVents||{};
-  let casementVentCount=0, awningVentCount=0, ventPerimeterFt=0;
-  cols.forEach((colW,ci)=>{ rows.forEach((rowH,ri)=>{
-    const t=cwVents[ri+'_'+ci];
-    if(t!=='casement'&&t!=='awning') return;
-    if(t==='casement') casementVentCount++; else awningVentCount++;
-    // For top row (ri===0) use per-column effective height; other rows unchanged
-    const effH=ri===0?cwEffTopH(rows,topCuts,ci):rowH;
-    const vOW=colW/FT_MM, vOH=effH/FT_MM, vPerim=2*(vOW+vOH), vArea=vOW*vOH;
-    ventPerimeterFt+=vPerim;
-    const vKw={outer_perim:vPerim,shutter_perim:vPerim,outer_area:vArea,shutter_area:vArea,
-      outer_height:vOH,outer_width:vOW,shutter_height:vOH,shutter_width:vOW,shutter_count:1,
-      net_perim:0,net_area:0,net_height:0,net_width:0,net_count:0,hinge_qty:0,divider_qty:0,
-      height_step:0,width_step:0,fixed_perim:0};
-    ((DB.rates.casementHardware||{})[series]||[]).forEach(item=>{
-      const q=evalVentHwQty(item.qty,vKw), rate=num(item.rate)||0;
-      // Row number shown bottom-to-top (R1 = bottom), same convention as the Rows input and the
-      // Openable vents picker in cwBodyHTML, so this label matches what the admin actually clicked.
-      if(q>0) hw.push({label:(item.name||'')+' ('+(t==='casement'?'Casement':'Awning')+' vent C'+(ci+1)+'·R'+(rows.length-ri)+')',qty:+q.toFixed(2),rate,unit:item.unit||'pc',amount:q*rate,note:''});
-    });
-  }); });
-  // One pooled Outer line + one pooled Shutter line for ALL vents combined (total rft, total amount),
-  // not one pair per vent — see the comment above the vent loop.
+  // Cleat: a short 2" stub at each transom segment across all zones, one per segment. 2" = 2/12 ft.
+  addCwSec('Cleat','Cleat',totalTransomSegCount*(2/12));
+  // One pooled Outer line + one pooled Shutter line for ALL vents combined across all zones.
   addCwSec('Outer','Outer',ventPerimeterFt);
   addCwSec('Shutter','Shutter',ventPerimeterFt);
   const aluminium=sec.reduce((s,x)=>s+x.amount,0);
-  // Bracket/connector hardware is priced per piece through its own fully-editable Curtain Wall
-  // Hardware table (DB.rates.curtainWallHardware[series] = [{name,qty,unit,rate}]), not through the
-  // aluminium profile parts catalogue — these aren't profile cuts, so there's no width/finish-based
-  // part to pick, just a name/formula/unit/rate the admin can add, delete or reformula freely.
-  const stockLenFt=Math.max(1,num(w.cwStockLen)||20);
-  // Per-mullion splice count — each mullion has its own height (raking), so total splices summed
-  let totalSplices=0;
-  for(let mi=0;mi<mullionCount;mi++){
-    const mh=(mi>0?colHtsMm[mi-1]:0); const mr=(mi<nCols?colHtsMm[mi]:0);
-    totalSplices+=Math.max(0,Math.ceil((Math.max(mh,mr)/FT_MM)/stockLenFt)-1);
-  }
-  const slabLineCount=cwSlabLines(w).filter(Boolean).length;
+  // Overall bounding box: width = widest zone (accounting for its offset), height = sum of every
+  // zone's own max-column-height stacked bottom to top.
+  const OW=totalWidthMm/FT_MM, OH=totalHeightMm/FT_MM, area=totalArea;
   // Fixed geometry keywords every Curtain Wall Hardware qty formula can use, plus — chained, in list
   // order — any EARLIER row's own name in the same list (normalized to snake_case) as a live reference
   // to that row's already-computed qty, e.g. a "Corner Bracket" row (qty 4) followed by an "Anchor
-  // Bolt" row with formula "corner_bracket*2".
+  // Bolt" row with formula "corner_bracket*2". corner_count is 4 per zone — each zone frames its own
+  // rectangle against the structure, so a 2-zone window needs 8 corner brackets, not 4.
   const cwHwBaseKw={
-    corner_count:4,
-    mullion_count:mullionCount,
-    line_count:lineCount,
-    straight_mullion_count:Math.max(0,mullionCount-2),
-    transom_seg_count:transomSegCount,
+    corner_count:4*zones.length,
+    mullion_count:totalMullionCount,
+    line_count:totalLineCount,
+    straight_mullion_count:Math.max(0,totalMullionCount-2*zones.length),
+    transom_seg_count:totalTransomSegCount,
     splice_count:totalSplices,
-    slab_count:mullionCount*slabLineCount,
+    slab_count:slabCountAccum,
     outer_height:OH,
     outer_width:OW,
     casement_vent_count:casementVentCount,
@@ -5685,19 +5737,18 @@ function calcCurtainWallWindow(w){
     const rate=num(it.rate)||0;
     hw.push({label:it.name,qty,rate,unit:it.unit||'pc',amount:qty*rate,note:''});
   });
-  // glass: every cell is a fixed pane, same glazing/thickness throughout this curtain wall
-  const dblG=glazing==='Double';
+  // glass: every cell is a fixed pane, same glazing/thickness throughout this curtain wall — summed
+  // across all zones (cellCount, area, double-glazing spacer perimeter were accumulated in the loop above)
   const hasGlass=dblG?(w.glassOuterThk||w.glassInnerThk):w.glassThk;
   if(hasGlass){
-    const cellCount=nCols*nRows;
+    const cellCount=totalCellCount;
     if(dblG){
       const half=+(area/2).toFixed(2);
       if(half>0){
         hw.push({label:`Glass — ${w.glassOuter||'Clear'} ${w.glassOuterThk||''} (outer) (Fixed ×${cellCount})`,qty:half,rate:glassRate(w.glassOuter,w.glassOuterThk),unit:'Sft',amount:half*glassRate(w.glassOuter,w.glassOuterThk),note:''});
         hw.push({label:`Glass — ${w.glassInner||'Clear'} ${w.glassInnerThk||''} (inner) (Fixed ×${cellCount})`,qty:half,rate:glassRate(w.glassInner,w.glassInnerThk),unit:'Sft',amount:half*glassRate(w.glassInner,w.glassInnerThk),note:''});
       }
-      let perimFt=0; rows.forEach((rh,ri)=>cols.forEach((cw,ci)=>{ const h=ri===0?cwEffTopH(rows,topCuts,ci):rh; perimFt+=2*((cw/FT_MM)+(h/FT_MM)); }));
-      perimFt=+perimFt.toFixed(2);
+      const perimFt=+dblGPerimFt.toFixed(2);
       if(perimFt>0) hw.push({label:`Spacer — ${w.spacer||''}`,qty:perimFt,rate:spacerRate(w.spacer),unit:'rft',amount:perimFt*spacerRate(w.spacer),note:''});
     } else {
       const ar=+area.toFixed(2);
@@ -5705,8 +5756,9 @@ function calcCurtainWallWindow(w){
     }
   }
   // auto-apply accessories (Rates → Accessories, applyTo:'All' or 'curtainwall') — same mechanism
-  // every other window type uses for silicone/labour etc.
-  const outerPerim=2*(OH+OW);
+  // every other window type uses for silicone/labour etc. outerPerim = sum of each zone's own
+  // perimeter (each zone is its own sealed rectangle against the structure).
+  const outerPerim=sumOuterPerimFt;
   Object.entries(DB.rates.accessories||{}).forEach(([name,acc])=>{
     const at=acc.applyTo||'—', qt=(acc.qtyType||'—').trim();
     if(at==='—'||qt==='—'||qt==='') return;
@@ -5724,57 +5776,61 @@ function calcCurtainWallWindow(w){
     lineTotal:withProfit*qty, perSqft:area?withProfit/area:0};
 }
 function prodGroupsCurtainWall(w){
-  const cols=cwCols(w), rows=cwRows(w), topCuts=cwTopCuts(w);
-  const nCols=cols.length, nRows=rows.length, mullionCount=nCols+1, lineCount=nRows+1;
+  // Zone-aware: pool cut lengths across ALL zones by exact length, so a mullion/transom/vent piece
+  // needed in more than one zone still consolidates into one cut-list line — same as the single-grid
+  // pooling every curtain wall already relied on, just merged across zones instead of within one grid.
+  const zones=cwZonesOf(w);
   const qty=num(w.qty)||1, series=w.series, width=w.width, glazing=w.glazing||'Single';
   const groups=[];
   const g=(name,part,pieces)=>{ const pf=pieces.filter(p=>p.len>0&&p.cnt>0); if(pf.length) groups.push({name,part,pieces:pf}); };
   const pickFor=(sec)=>pickPart(series,sec,width,(w.picks||{})[sec],glazing,0,null);
   const partOf=(sec)=>{ const p=pickFor(sec); return p?p.part+(p.width?(' '+p.width):''):''; };
-  const colHtsMm=cols.map((_,ci)=>cwColHeight(rows,topCuts,ci));
-  const widthMm=cols.reduce((a,b)=>a+b,0);
-  // CW Mullion: each vertical mullion is cut to the height of the taller adjacent column — pool by
-  // exact length so identical-height mullions consolidate into one cut-list line.
-  if(series&&hasSection(series,'CW Mullion',null)){
-    const mTally={};
+  const addTo=(tally,len,cnt)=>{ tally[len]=(tally[len]||0)+cnt; };
+
+  const mullionTally={}, transomTally={}, coverTally={}, pressureOrUTally={}, cleatTally={}, outerTally={}, shutterTally={};
+  let totalTransomSegCount=0;
+  const capSec=cwEffectiveType(w)==='structural'?'U-Insert':'Pressure Plate';
+
+  zones.forEach(z=>{
+    const cols=zCols(z), rows=zRows(z), topCuts=zTopCuts(z);
+    const nCols=cols.length, nRows=rows.length, mullionCount=nCols+1, lineCount=nRows+1;
+    const colHtsMm=cols.map((_,ci)=>cwColHeight(rows,topCuts,ci));
+    const widthMm=cols.reduce((a,b)=>a+b,0);
+    const transomSegCount=nCols*lineCount;
+    totalTransomSegCount+=transomSegCount;
+
+    // CW Mullion / Cover Plate / Pressure Plate-or-U-Insert: each vertical mullion is cut to the
+    // height of the taller adjacent column — pooled by exact length across all zones.
     for(let mi=0;mi<mullionCount;mi++){
       const lh=mi>0?colHtsMm[mi-1]:0; const rh=mi<nCols?colHtsMm[mi]:0;
       const len=Math.ceil(Math.max(lh,rh));
-      mTally[len]=(mTally[len]||0)+1;
+      addTo(mullionTally,len,1); addTo(coverTally,len,1); addTo(pressureOrUTally,len,1);
     }
-    g('CW Mullion',partOf('CW Mullion'),Object.keys(mTally).map(l=>({len:+l,cnt:mTally[l]*qty})));
-  }
-  if(series&&hasSection(series,'CW Transom',null)) g('CW Transom',partOf('CW Transom'),[{len:Math.ceil(widthMm),cnt:lineCount*qty}]);
-  // Cover Plate / Pressure Plate / U-Insert: same per-mullion height pooling + transom-width pieces
-  ['Cover Plate', cwEffectiveType(w)==='structural'?'U-Insert':'Pressure Plate'].forEach(sec=>{
-    if(!(series&&hasSection(series,sec,null))) return;
-    const mTally={};
-    for(let mi=0;mi<mullionCount;mi++){
-      const lh=mi>0?colHtsMm[mi-1]:0; const rh=mi<nCols?colHtsMm[mi]:0;
-      const len=Math.ceil(Math.max(lh,rh));
-      mTally[len]=(mTally[len]||0)+1;
-    }
-    const pieces=Object.keys(mTally).map(l=>({len:+l,cnt:mTally[l]*qty}));
-    pieces.push({len:Math.ceil(widthMm),cnt:lineCount*qty});
-    g(sec,partOf(sec),pieces);
-  });
-  const transomSegCount=nCols*lineCount;
-  if(series&&hasSection(series,'Cleat',null)) g('Cleat',partOf('Cleat'),[{len:51,cnt:transomSegCount*qty}]);
-  // Vent Outer/Shutter — per-column top-row height for raking
-  ['Outer','Shutter'].forEach(secName=>{
-    if(!(series&&hasSection(series,secName,null))) return;
-    const cwVents=w.cwVents||{};
-    const tally={};
+    addTo(transomTally,Math.ceil(widthMm),lineCount);
+    addTo(coverTally,Math.ceil(widthMm),lineCount);
+    addTo(pressureOrUTally,Math.ceil(widthMm),lineCount);
+
+    // Vent Outer/Shutter — per-column top-row height for raking, pooled across zones too
+    const zVents=z.vents||{};
     cols.forEach((colW,ci)=>{ rows.forEach((rowH,ri)=>{
-      const t=cwVents[ri+'_'+ci];
+      const t=zVents[ri+'_'+ci];
       if(t!=='casement'&&t!=='awning') return;
       const effH=ri===0?cwEffTopH(rows,topCuts,ci):rowH;
       const lw=Math.ceil(colW), lh=Math.ceil(effH);
-      tally[lw]=(tally[lw]||0)+2; tally[lh]=(tally[lh]||0)+2;
+      addTo(outerTally,lw,2); addTo(outerTally,lh,2);
+      addTo(shutterTally,lw,2); addTo(shutterTally,lh,2);
     }); });
-    const pieces=Object.keys(tally).map(len=>({len:+len,cnt:tally[len]*qty}));
-    if(pieces.length) g(secName,partOf(secName),pieces);
   });
+  addTo(cleatTally,51,totalTransomSegCount);
+
+  const toPieces=t=>Object.keys(t).map(l=>({len:+l,cnt:t[l]*qty}));
+  if(series&&hasSection(series,'CW Mullion',null)) g('CW Mullion',partOf('CW Mullion'),toPieces(mullionTally));
+  if(series&&hasSection(series,'CW Transom',null)) g('CW Transom',partOf('CW Transom'),toPieces(transomTally));
+  if(series&&hasSection(series,'Cover Plate',null)) g('Cover Plate',partOf('Cover Plate'),toPieces(coverTally));
+  if(series&&hasSection(series,capSec,null)) g(capSec,partOf(capSec),toPieces(pressureOrUTally));
+  if(series&&hasSection(series,'Cleat',null)) g('Cleat',partOf('Cleat'),toPieces(cleatTally));
+  if(series&&hasSection(series,'Outer',null)) g('Outer',partOf('Outer'),toPieces(outerTally));
+  if(series&&hasSection(series,'Shutter',null)) g('Shutter',partOf('Shutter'),toPieces(shutterTally));
   return groups;
 }
 function prodGroups(w){
@@ -6699,7 +6755,7 @@ function winRowHTMLCurtainWall(w,i){
   return `<div class="winrow ${w._open?'open':''}" id="wr_${w.id}">
     <div class="wh" onclick="toggleWin('${w.id}')">${img}
       <div style="flex:1"><b>${String(i+1).padStart(2,'0')} · ${esc(w.name||'Curtain Wall window')}</b>
-        <div class="muted" style="font-size:12px">Curtain Wall · ${esc(w.series||'—')} · ${cwCols(w).length}×${cwRows(w).length} grid · Qty ${num(w.qty)||1}</div></div>
+        <div class="muted" style="font-size:12px">Curtain Wall · ${esc(w.series||'—')} · ${cwGridSummary(w)} · Qty ${num(w.qty)||1}</div></div>
       <div class="right"><div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div></div>
       ${(QRO||QPO)?'':` <button class="ghost sm danger no-print" onclick="event.stopPropagation();delWindow('${w.id}')">&#x2715;</button>`}</div>
     <div class="wb">${cwBodyHTML(w)}</div></div>`;
@@ -6707,12 +6763,116 @@ function winRowHTMLCurtainWall(w,i){
 // ---- Curtain Wall grid editors: columns/rows are arrays, so unlike every other field they can't go
 // through the generic upd(id,el) data-k setter (that handles one scalar key, not add/remove/reindex
 // of a list) — these mutate the array directly, then do the same save+recompute+re-render upd() does.
+// === Curtain Wall Zones: setters ===
+// A window stays on the legacy single-grid fields/UI (cwCols/cwRows/cwSlabs/cwSlabHt/cwVents/
+// cwTopCut at the top level) until the user explicitly opts in via cwSplitIntoZones, which copies
+// those fields into w.cwZones=[{...}] — one zone reproducing the exact same grid (offsetX 0) — so
+// nothing about an existing quotation changes until the user asks for a second zone. From then on
+// pricing/production/geometry all read through cwZonesOf(w), which returns w.cwZones when present.
+function cwSplitIntoZones(id){
+  const w=findWinObj(id);
+  if(Array.isArray(w.cwZones)&&w.cwZones.length) return;
+  w.cwZones=[{
+    cols:(w.cwCols&&w.cwCols.length?w.cwCols:[{w:1000}]).map(c=>({w:num(c.w)||0})),
+    rows:(w.cwRows&&w.cwRows.length?w.cwRows:[{h:1000}]).map(r=>({h:num(r.h)||0})),
+    slabs:cwSlabLines(w).slice(),
+    slabHt:Object.assign({},w.cwSlabHt||{}),
+    vents:Object.assign({},w.cwVents||{}),
+    topCut:(w.cwTopCut||[]).slice(),
+    offsetX:0
+  }];
+  cwRefresh(id);
+}
+// cwAddZone: new zone stacks ABOVE every existing one (zones are stored bottom-to-top, so pushing
+// to the end of the array puts it at the top) — matches the user's own sketches, where the narrower/
+// different band sits above a wide base.
+function cwAddZone(id){
+  const w=findWinObj(id); w.cwZones=w.cwZones||[];
+  w.cwZones.push({cols:[{w:1000}],rows:[{h:1000},{h:1000}],slabs:[false,true,true],slabHt:{},vents:{},topCut:[],offsetX:0});
+  cwRefresh(id);
+}
+function cwDelZone(id,zi){
+  const w=findWinObj(id); if(!Array.isArray(w.cwZones)||w.cwZones.length<=1) return;
+  w.cwZones.splice(zi,1); w.picks={}; cwRefresh(id);
+}
+function cwZAddCol(id,zi){ const w=findWinObj(id); const z=w.cwZones[zi]; z.cols=z.cols||[]; z.cols.push({w:1000}); if(z.topCut) z.topCut.push(0); cwRefresh(id); }
+function cwZDelCol(id,zi,idx){ const w=findWinObj(id); const z=w.cwZones[zi]; if((z.cols||[]).length<=1) return; z.cols.splice(idx,1); if(z.topCut) z.topCut.splice(idx,1); w.picks={}; cwRefresh(id); }
+function cwZSetCol(id,zi,idx,val){ const w=findWinObj(id); const z=w.cwZones[zi]; z.cols=z.cols||[]; z.cols[idx]=z.cols[idx]||{}; z.cols[idx].w=num(val)||0; save(); cloudSaveQuote(curr()); const r=calcWindow(w),wr=document.getElementById('wr_'+id); if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); } }
+function cwZAddRow(id,zi){ const w=findWinObj(id); const z=w.cwZones[zi]; z.rows=z.rows||[]; z.rows.push({h:1000}); cwRefresh(id); }
+function cwZDelRow(id,zi,idx){ const w=findWinObj(id); const z=w.cwZones[zi]; if((z.rows||[]).length<=1) return; z.rows.splice(idx,1); w.picks={}; if(z.slabs) z.slabs.splice(idx,1); cwRefresh(id); }
+function cwZSetRow(id,zi,idx,val){ const w=findWinObj(id); const z=w.cwZones[zi]; z.rows=z.rows||[]; z.rows[idx]=z.rows[idx]||{}; z.rows[idx].h=num(val)||0; save(); cloudSaveQuote(curr()); const r=calcWindow(w),wr=document.getElementById('wr_'+id); if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); } }
+function cwZSetSlab(id,zi,lineIdx,checked){ const w=findWinObj(id); const z=w.cwZones[zi]; z.slabs=zSlabLines(z); z.slabs[lineIdx]=!!checked; cwRefresh(id); }
+function cwZSetSlabHt(id,zi,lineIdx,val){ const w=findWinObj(id); const z=w.cwZones[zi]; z.slabHt=z.slabHt||{}; z.slabHt[lineIdx]=num(val)||''; save(); cloudSaveQuote(curr()); }
+function cwZSetVent(id,zi,r,c,type){ const w=findWinObj(id); const z=w.cwZones[zi]; z.vents=z.vents||{}; const k=r+'_'+c; if(type) z.vents[k]=type; else delete z.vents[k]; cwRefresh(id); }
+function cwZToggleRaking(id,zi,on){ const w=findWinObj(id); const z=w.cwZones[zi]; if(on){ z._rakingOpen=true; if(!z.topCut||!z.topCut.length) z.topCut=(z.cols||[{w:1000}]).map(()=>0); } else { delete z.topCut; delete z._rakingOpen; } cwRefresh(id); }
+function cwZSetTopCut(id,zi,ci,val){ const w=findWinObj(id); const z=w.cwZones[zi]; z.topCut=z.topCut||[]; z.topCut[ci]=num(val)||0; save(); cloudSaveQuote(curr()); const r=calcWindow(w),wr=document.getElementById('wr_'+id); if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); } }
+function cwZSetOffsetX(id,zi,val){ const w=findWinObj(id); const z=w.cwZones[zi]; z.offsetX=Math.max(0,num(val)||0); save(); cloudSaveQuote(curr()); const r=calcWindow(w),wr=document.getElementById('wr_'+id); if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); } }
+// One zone's full editor card — mirrors the legacy single-grid card's Columns/Rows/Slab lines/
+// Raking/Vents sections exactly, just scoped to z=w.cwZones[zi] and its own cwZ* setters, plus an
+// Offset-from-left field and a remove-zone button.
+function cwZoneCardHTML(w,zi,fin){
+  const z=w.cwZones[zi];
+  const cols=z.cols&&z.cols.length?z.cols:[{w:1000}];
+  const rows=z.rows&&z.rows.length?z.rows:[{h:1000}];
+  const slabs=zSlabLines(z);
+  const zoneLabel=zi===0?'Zone 1 (bottom)':(zi===w.cwZones.length-1?`Zone ${zi+1} (top)`:`Zone ${zi+1}`);
+  return `<div class="card" style="margin-top:10px">
+    <div class="hd"><b>${zoneLabel}</b><span class="muted" style="font-size:12px">${cols.length} column${cols.length>1?'s':''} × ${rows.length} row${rows.length>1?'s':''} · ${(cols.reduce((a,c)=>a+(num(c.w)||0),0))}mm × ${(rows.reduce((a,rr)=>a+(num(rr.h)||0),0))}mm${num(z.offsetX)>0?` · offset ${num(z.offsetX)}mm`:''}
+      ${fin?'':`<button class="ghost sm danger" style="margin-left:10px" onclick="cwDelZone('${w.id}',${zi})" ${w.cwZones.length<=1?'disabled':''}>Remove zone</button>`}</span></div>
+    <div class="bd" style="padding:12px 16px">
+      <div class="field" style="max-width:260px;margin-bottom:12px"><label>Offset from left (mm) <span class="muted" style="text-transform:none">— how far this zone's left edge sits in from the overall drawing's left edge; 0 = flush left</span></label><input type="number" min="0" value="${num(z.offsetX)||0}" onchange="cwZSetOffsetX('${w.id}',${zi},this.value)"></div>
+      <div style="margin-bottom:10px"><b style="font-size:12.5px">Columns (left → right, mm)</b></div>
+      <div class="row" style="flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        ${cols.map((c,ci)=>`<div style="display:flex;align-items:center;gap:4px"><span class="muted" style="font-size:11px">C${ci+1}</span><input type="number" min="1" value="${num(c.w)||0}" style="width:80px" onchange="cwZSetCol('${w.id}',${zi},${ci},this.value)"> mm
+          ${fin?'':`<button class="ghost sm danger" onclick="cwZDelCol('${w.id}',${zi},${ci})" ${cols.length<=1?'disabled':''}>&#x2715;</button>`}</div>`).join('')}
+        ${fin?'':`<button class="sm" onclick="cwZAddCol('${w.id}',${zi})">+ Column</button>`}
+      </div>
+      <div style="margin-bottom:10px"><b style="font-size:12.5px">Rows (bottom → top, mm)</b></div>
+      <div class="row" style="flex-wrap:wrap;gap:8px;margin-bottom:14px">
+        ${rows.map((rr,ri)=>ri).slice().reverse().map(ri=>{ const rr=rows[ri];
+          return `<div style="display:flex;align-items:center;gap:4px"><span class="muted" style="font-size:11px">R${rows.length-ri}</span><input type="number" min="1" value="${num(rr.h)||0}" style="width:80px" onchange="cwZSetRow('${w.id}',${zi},${ri},this.value)"> mm
+          ${fin?'':`<button class="ghost sm danger" onclick="cwZDelRow('${w.id}',${zi},${ri})" ${rows.length<=1?'disabled':''}>&#x2715;</button>`}</div>`;
+        }).join('')}
+        ${fin?'':`<button class="sm" onclick="cwZAddRow('${w.id}',${zi})">+ Row</button>`}
+      </div>
+      <div style="margin-bottom:6px"><b style="font-size:12.5px">Slab lines</b> <span class="muted" style="font-size:11.5px">— flag every horizontal line (head, each interior transom, sill) that lands on a floor slab for THIS zone.</span></div>
+      <div class="row" style="flex-wrap:wrap;gap:10px">
+        ${slabs.map((s,li)=>`<div class="field" style="min-width:160px"><label><input type="checkbox" ${s?'checked':''} onchange="cwZSetSlab('${w.id}',${zi},${li},this.checked)" style="width:auto;margin-right:6px">${li===0?'Head (top edge)':(li===slabs.length-1?'Sill (bottom edge)':'Transom line '+li)}</label>
+          ${s?`<input type="number" min="0" placeholder="Slab-to-slab height (mm)" value="${((z.slabHt||{})[li])||''}" onchange="cwZSetSlabHt('${w.id}',${zi},${li},this.value)" style="margin-top:4px">`:''}</div>`).join('')}
+      </div>
+      <div style="margin:14px 0 6px"><b style="font-size:12.5px">Raking / Sloped top edge</b> <span class="muted" style="font-size:11.5px">— per-column top-row height override for this zone only.</span></div>
+      <div style="margin-bottom:4px"><label><input type="checkbox" ${(z.topCut||[]).some(v=>num(v)>0)?'checked':''} onchange="cwZToggleRaking('${w.id}',${zi},this.checked)" style="width:auto;margin-right:6px">Enable per-column top-row height overrides</label></div>
+      ${(z.topCut||[]).some(v=>num(v)>0)||z._rakingOpen?`
+      <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
+        ${cols.map((c,ci)=>`<div style="display:flex;align-items:center;gap:4px"><span class="muted" style="font-size:11px">C${ci+1}</span><input type="number" min="0" value="${((z.topCut||[])[ci])||''}" style="width:80px" placeholder="${num(rows[0].h)||0}" onchange="cwZSetTopCut('${w.id}',${zi},${ci},this.value)"> mm</div>`).join('')}
+      </div>`:''}
+      <div style="margin:14px 0 6px"><b style="font-size:12.5px">Openable vents</b> <span class="muted" style="font-size:11.5px">— mark any cell in this zone as a casement or awning vent.</span></div>
+      <div class="row" style="flex-wrap:wrap;gap:8px">
+        ${rows.map((rr,ri)=>ri).slice().reverse().map(ri=>cols.map((cc,ci)=>{
+          const t=(z.vents||{})[ri+'_'+ci]||'';
+          return `<div style="display:flex;align-items:center;gap:4px"><span class="muted" style="font-size:11px">C${ci+1}·R${rows.length-ri}</span>
+            <select onchange="cwZSetVent('${w.id}',${zi},${ri},${ci},this.value)" style="font-size:12px">
+              <option value="" ${t===''?'selected':''}>Fixed</option>
+              <option value="casement" ${t==='casement'?'selected':''}>Casement</option>
+              <option value="awning" ${t==='awning'?'selected':''}>Awning</option>
+            </select></div>`;
+        }).join('')).join('')}
+      </div>
+    </div></div>`;
+}
+// Short grid summary for the window-row header: "N columns × N rows" for an ordinary single-grid
+// curtain wall, or "N zones" once the window has opted into cwZones (a flat ×col×row count stops
+// meaning anything once each zone has its own grid).
+function cwGridSummary(w){
+  if(Array.isArray(w.cwZones)&&w.cwZones.length) return `${w.cwZones.length} zone${w.cwZones.length>1?'s':''}`;
+  return `${cwCols(w).length}×${cwRows(w).length} grid`;
+}
 function cwRefresh(id){
   const q=curr(); if(!q) return; save(); cloudSaveQuote(q);
   const w=findWinObj(id), r=calcWindow(w), wr=document.getElementById('wr_'+id);
   if(!wr) return;
   const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`;
-  const sub=wr.querySelector('.wh .muted'); if(sub) sub.textContent=`Curtain Wall · ${esc(w.series||'—')} · ${cwCols(w).length}×${cwRows(w).length} grid · Qty ${num(w.qty)||1}`;
+  const sub=wr.querySelector('.wh .muted'); if(sub) sub.textContent=`Curtain Wall · ${esc(w.series||'—')} · ${cwGridSummary(w)} · Qty ${num(w.qty)||1}`;
   wr.querySelector('.wb').innerHTML=cwBodyHTML(w);
 }
 function cwAddCol(id){ const w=findWinObj(id); w.cwCols=w.cwCols||[]; w.cwCols.push({w:1000}); if(w.cwTopCut) w.cwTopCut.push(0); cwRefresh(id); }
@@ -6785,7 +6945,16 @@ function cwBodyHTML(w){
      <div class="field"><label>Inner thickness</label><input data-k="glassInnerThk" value="${esc(w.glassInnerThk||'')}" ${bind} placeholder="e.g. 6mm"></div>
      <div class="field"><label>Profit %</label><input data-k="profit" type="number" step="0.5" value="${num(w.profit)||0}" ${bind}></div>
    </div>`:''}
-   <div class="card" style="margin-top:14px"><div class="hd"><b>Module grid</b><span class="muted" style="font-size:12px">${cols.length} column${cols.length>1?'s':''} × ${rows.length} row${rows.length>1?'s':''} · ${(cols.reduce((a,c)=>a+(num(c.w)||0),0))}mm × ${(rows.reduce((a,rr)=>a+(num(rr.h)||0),0))}mm</span></div>
+   ${Array.isArray(w.cwZones)&&w.cwZones.length?`
+   <div class="row" style="justify-content:space-between;align-items:center;margin-top:14px">
+     <b style="font-size:13px">Curtain Wall Zones</b>
+     <span class="muted" style="font-size:11.5px">${w.cwZones.length} zone${w.cwZones.length>1?'s':''} stacked bottom → top — each zone has its own column/row grid, slab lines, raking and vents, with an optional left offset for a narrower band set in from the one below.</span>
+   </div>
+   ${w.cwZones.map((z,zi)=>cwZoneCardHTML(w,zi,fin)).join('')}
+   ${fin?'':`<div style="margin:10px 0 4px"><button class="sm" onclick="cwAddZone('${w.id}')">+ Add Zone (stacks above the top zone)</button></div>`}
+   `:`
+   <div class="card" style="margin-top:14px"><div class="hd"><b>Module grid</b><span class="muted" style="font-size:12px">${cols.length} column${cols.length>1?'s':''} × ${rows.length} row${rows.length>1?'s':''} · ${(cols.reduce((a,c)=>a+(num(c.w)||0),0))}mm × ${(rows.reduce((a,rr)=>a+(num(rr.h)||0),0))}mm
+     ${fin?'':`<button class="ghost sm" style="margin-left:10px" onclick="cwSplitIntoZones('${w.id}')" title="For a building with more than one independent grid stacked vertically — e.g. a wide multi-column base transitioning to a narrower band of floors above">+ Split into zones</button>`}</span></div>
     <div class="bd" style="padding:12px 16px">
       <div style="margin-bottom:10px"><b style="font-size:12.5px">Columns (left → right, mm)</b></div>
       <div class="row" style="flex-wrap:wrap;gap:8px;margin-bottom:10px">
@@ -6833,6 +7002,7 @@ function cwBodyHTML(w){
         }).join('')).join('')}
       </div>
     </div></div>
+   `}
    <div class="bd-wrap">${breakdownHTML(r,w.id)}</div>`;
 }
 function addCurtainWallWindow(){
@@ -7194,7 +7364,7 @@ function upd(id,el){
   const sub=wr.querySelector('.wh .muted');
   if(sub){
     if(isCornerParent) sub.textContent=`Corner/Bay · ${(w.wings||[]).map(wg=>wg.series).filter(Boolean).join(' + ')||'—'} · ${dimStr(w)} · Qty ${num(w.qty)||1}`;
-    else if(isCurtainWall) sub.textContent=`Curtain Wall · ${w.series||'—'} · ${cwCols(w).length}×${cwRows(w).length} grid · Qty ${num(w.qty)||1}`;
+    else if(isCurtainWall) sub.textContent=`Curtain Wall · ${w.series||'—'} · ${cwGridSummary(w)} · Qty ${num(w.qty)||1}`;
     else if(parent) sub.textContent=dimStr(w);
     else sub.textContent=`${w.category||''} · ${w.series||'—'} · ${w.finish||''} · ${dimStr(w)} · Qty ${num(w.qty)||1}`;
   }
@@ -9034,7 +9204,7 @@ function dsGeometry(w){
   }
 
   // ---- columns (mm) + optional per-column cell split ----
-  let colsMm, colsTotalMm=wMm, nShOpen, columns=null, rows=null, grid=null, cwTopCutArr=null, cwColHts=null;
+  let colsMm, colsTotalMm=wMm, nShOpen, columns=null, rows=null, grid=null, cwTopCutArr=null, cwColHts=null, cwZonesGeo=null;
   if(isSlidingLike){
     const nSh=Math.max(1,num(w.nShutters)||2);
     const base=Math.floor(wMm/nSh), rem=wMm-base*nSh;
@@ -9046,14 +9216,45 @@ function dsGeometry(w){
     colsMm=Array.from({length:nC},(_,i)=>base+(i<rem?1:0));
     nShOpen=0;
   } else if(wtype==='curtainwall'){
-    colsMm=cwCols(w);
-    rowsMm=cwRows(w);
-    const _topCuts=cwTopCuts(w);
-    // Per-column total heights (mm) — when raking, each column may have a different top-row height
-    cwColHts=colsMm.map((_,ci)=>cwColHeight(rowsMm,_topCuts,ci));
-    cwTopCutArr=_topCuts;
-    rowsTotalMm=Math.max(...cwColHts)||rowsMm.reduce((a,b)=>a+b,0)||hMm;
-    nShOpen=0;
+    const zones=cwZonesOf(w);
+    if(zones.length>1){
+      // Multi-zone: each zone keeps its own column/row grid, raking-aware per-column heights, and
+      // left offset. Zones stack bottom-to-top (zone 0 = lowest, matching the cwZones/row convention
+      // elsewhere), so yTopMm — measured down from the very top of the whole drawing — is built by
+      // walking from the LAST (topmost) zone down to the first, accumulating each zone's own height.
+      let boundingWidthMm=0;
+      const zGeosTmp=zones.map(z=>{
+        const zc=zCols(z), zr=zRows(z), ztc=zTopCuts(z);
+        const zColHts=zc.map((_,ci)=>cwColHeight(zr,ztc,ci));
+        const zWidthMm=zc.reduce((a,b)=>a+b,0);
+        const zHeightMm=Math.max(...zColHts)||1;
+        const zOffX=zOffsetX(z);
+        boundingWidthMm=Math.max(boundingWidthMm, zOffX+zWidthMm);
+        const zv=z.vents||{};
+        const zVentTypeGrid=[];
+        for(let r=0;r<zr.length;r++){ const trow=[]; for(let c=0;c<zc.length;c++){ const t=zv[r+'_'+c]; trow.push((t==='casement'||t==='awning')?t:null); } zVentTypeGrid.push(trow); }
+        return {colsMm:zc,rowsMm:zr,topCutArr:ztc,colHts:zColHts,widthMm:zWidthMm,heightMm:zHeightMm,offsetXMm:zOffX,ventTypeGrid:zVentTypeGrid};
+      });
+      let yAcc=0;
+      for(let i=zones.length-1;i>=0;i--){ zGeosTmp[i].yTopMm=yAcc; yAcc+=zGeosTmp[i].heightMm; }
+      cwZonesGeo=zGeosTmp;
+      // Harmless fallback values (unused by elevationSVG once cwZonesGeo is set) so every other
+      // branch below that reads colsMm/rowsMm/colsTotalMm/rowsTotalMm keeps working unchanged.
+      colsMm=zGeosTmp[zGeosTmp.length-1].colsMm;
+      rowsMm=zGeosTmp[zGeosTmp.length-1].rowsMm;
+      colsTotalMm=boundingWidthMm;
+      rowsTotalMm=yAcc;
+      nShOpen=0;
+    } else {
+      colsMm=cwCols(w);
+      rowsMm=cwRows(w);
+      const _topCuts=cwTopCuts(w);
+      // Per-column total heights (mm) — when raking, each column may have a different top-row height
+      cwColHts=colsMm.map((_,ci)=>cwColHeight(rowsMm,_topCuts,ci));
+      cwTopCutArr=_topCuts;
+      rowsTotalMm=Math.max(...cwColHts)||rowsMm.reduce((a,b)=>a+b,0)||hMm;
+      nShOpen=0;
+    }
   } else {
     const ov=cat&&cat.layoutOverride;
     // Manual override (Catalogue → Edit Window Type → Elevation Layout Override) always wins when
@@ -9215,7 +9416,7 @@ function dsGeometry(w){
   // SAME true row/col index cwRows()/cwCols() use — see calcCurtainWallWindow/prodGroupsCurtainWall,
   // which read the identical w.cwVents map for pricing/cut-list).
   let ventTypeGrid=null;
-  if(wtype==='curtainwall'){
+  if(wtype==='curtainwall' && !cwZonesGeo){
     const vents=w.cwVents||{};
     ventTypeGrid=[];
     for(let r=0;r<nRows;r++){
@@ -9242,7 +9443,7 @@ function dsGeometry(w){
   // a 2-track slider is typically 1 handle, a 3-track 2 handles, and so on, already encoded per
   // code. The Design Summary drawing should show exactly that many handles, not one per panel.
   const handleQty=wtype==='curtainwall'?0:((w.handleQty===0||w.handleQty==='0')?0:(num(w.handleQty)||(cat&&cat.handleQty!=null?num(cat.handleQty):1)));
-  return {wMm,hMm,colsMm,rowsMm,colsTotalMm,rowsTotalMm,nCols,nRows,wtype,openableGrid,ventTypeGrid,isSlidingLike,columns,rows,grid,outsideView,openingData,handleQty,cwTopCutArr,cwColHts};
+  return {wMm,hMm,colsMm,rowsMm,colsTotalMm,rowsTotalMm,nCols,nRows,wtype,openableGrid,ventTypeGrid,isSlidingLike,columns,rows,grid,outsideView,openingData,handleQty,cwTopCutArr,cwColHts,cwZonesGeo};
 }
 // Which sliding-column indices (0-based, left to right) get a handle glyph when only `handleQty`
 // of the `nCols` panels actually carry hardware. Handles sit on the sashes nearest the center
@@ -9337,6 +9538,87 @@ function elevationSVG(geo,iW,iH){
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${iW} ${iH}" width="${iW}" height="${iH}" style="display:block;overflow:visible;background:#f8f8f8">
       <rect x="1" y="1" width="${iW-2}" height="${iH-2}" fill="none" stroke="#222" stroke-width="2.5"/>
       ${cells}${dividers}
+    </svg>`;
+  }
+  if(geo.cwZonesGeo){
+    // Curtain Wall Zones: several independently-gridded bands stacked bottom-to-top (zone 0 lowest),
+    // each possibly narrower/offset from the one below (see dsGeometry's cwZonesOf/zones branch).
+    // Drawn as ONE continuous elevation: every zone's own cell grid, dividers and (raking-aware)
+    // border are scaled into its own rectangle within the shared iW×iH canvas, positioned by its
+    // offsetXMm (left) and yTopMm (down from the very top of the whole drawing) — mirroring exactly
+    // the single-zone raking logic below, just repeated once per zone.
+    const zones=geo.cwZonesGeo;
+    const boundW=geo.colsTotalMm||1, boundH=geo.rowsTotalMm||1;
+    let cells='', dividers='', borders='';
+    zones.forEach(z=>{
+      const zW=z.widthMm||1, zH=z.heightMm||1, zOffX=z.offsetXMm||0, zYTop=z.yTopMm||0;
+      const zx0=Math.round(iW*zOffX/boundW), zx1=Math.round(iW*(zOffX+zW)/boundW);
+      const zy0=Math.round(iH*zYTop/boundH), zy1=Math.round(iH*(zYTop+zH)/boundH);
+      const zPxW=Math.max(1,zx1-zx0), zPxH=Math.max(1,zy1-zy0);
+      const topCuts=z.topCutArr||[];
+      const isRaking=topCuts.some(v=>v>0);
+      const colHts=z.colHts||z.colsMm.map(()=>zH);
+      const maxColHtMm=Math.max(...colHts)||1;
+      const colPx=[]; { let acc=0; z.colsMm.forEach(mmv=>{ const cw=Math.max(1,Math.round(zPxW*mmv/zW)); colPx.push({x0:acc,w:cw}); acc+=cw; });
+        if(colPx.length){ const last=colPx[colPx.length-1]; last.w=Math.max(1,last.w+(zPxW-acc)); } }
+      const rowPx=[]; { let acc=0; z.rowsMm.forEach(mmv=>{ const ch=Math.max(1,Math.round(zPxH*mmv/zH)); rowPx.push({y0:acc,h:ch}); acc+=ch; });
+        if(rowPx.length){ const last=rowPx[rowPx.length-1]; last.h=Math.max(1,last.h+(zPxH-acc)); } }
+      const topRowPxH=z.colsMm.map((_,ci)=>{
+        if(!isRaking) return rowPx[0]?rowPx[0].h:0;
+        const effH=topCuts[ci]>0?topCuts[ci]:z.rowsMm[0];
+        return Math.max(1,Math.round(zPxH*effH/maxColHtMm));
+      });
+      const topRowY0=z.colsMm.map((_,ci)=>{
+        if(!isRaking) return 0;
+        return Math.max(0, Math.round(zPxH*(maxColHtMm-colHts[ci])/maxColHtMm));
+      });
+      for(let r=0;r<rowPx.length;r++){
+        for(let c=0;c<colPx.length;c++){
+          const {x0,w:cw}=colPx[c];
+          const cy0= r===0 ? topRowY0[c] : (isRaking ? (topRowY0[c]+topRowPxH[c]+rowPx.slice(1,r).reduce((a,rr)=>a+rr.h,0)) : rowPx[r].y0);
+          const ch= r===0 ? topRowPxH[c] : rowPx[r].h;
+          const open=!!((z.ventTypeGrid[r]||[])[c]);
+          const inset=1.5;
+          const ix=zx0+x0+inset, iy=zy0+cy0+inset, icw=Math.max(1,cw-2*inset), ich=Math.max(1,ch-2*inset);
+          const cellType=(z.ventTypeGrid[r]&&z.ventTypeGrid[r][c])||wtype;
+          cells+=`<rect x="${ix}" y="${iy}" width="${icw}" height="${ich}" fill="${cellFillColor(open)}" stroke="none"/>`;
+          cells+=cellGlyphMarkup(ix,iy,icw,ich,open,cellType,c,outsideView,false,colPx.length);
+        }
+      }
+      if(isRaking){
+        for(let c=1;c<colPx.length;c++){
+          const x=zx0+colPx[c].x0;
+          const yTop=zy0+Math.min(topRowY0[c-1],topRowY0[c]);
+          dividers+=`<line x1="${x}" y1="${yTop}" x2="${x}" y2="${zy0+zPxH}" stroke="#222" stroke-width="2"/>`;
+        }
+        for(let r=1;r<rowPx.length;r++){
+          for(let c=0;c<colPx.length;c++){
+            const segY=zy0+topRowY0[c]+topRowPxH[c]+rowPx.slice(1,r).reduce((a,rr)=>a+rr.h,0);
+            const {x0,w:cw}=colPx[c];
+            dividers+=`<line x1="${zx0+x0}" y1="${segY}" x2="${zx0+x0+cw}" y2="${segY}" stroke="#222" stroke-width="2"/>`;
+          }
+        }
+      } else {
+        for(let c=1;c<colPx.length;c++){ const x=zx0+colPx[c].x0; dividers+=`<line x1="${x}" y1="${zy0}" x2="${x}" y2="${zy0+zPxH}" stroke="#222" stroke-width="2"/>`; }
+        for(let r=1;r<rowPx.length;r++){ const y=zy0+rowPx[r].y0; dividers+=`<line x1="${zx0}" y1="${y}" x2="${zx0+zPxW}" y2="${y}" stroke="#222" stroke-width="2"/>`; }
+      }
+      // Each zone is drawn as its own sealed frame (stepped polygon if raking, rectangle otherwise) —
+      // matching how pricing treats every zone as its own rectangle against the structure.
+      if(isRaking){
+        let pts=[];
+        for(let c=0;c<colPx.length;c++){
+          const lx=zx0+colPx[c].x0, rx=lx+colPx[c].w, ty=zy0+topRowY0[c];
+          pts.push(`${lx},${ty}`); pts.push(`${rx},${ty}`);
+        }
+        pts.push(`${zx0+zPxW},${zy0+zPxH}`);
+        pts.push(`${zx0},${zy0+zPxH}`);
+        borders+=`<polygon points="${pts.join(' ')}" fill="none" stroke="#222" stroke-width="2.5"/>`;
+      } else {
+        borders+=`<rect x="${zx0+0.5}" y="${zy0+0.5}" width="${Math.max(1,zPxW-1)}" height="${Math.max(1,zPxH-1)}" fill="none" stroke="#222" stroke-width="2.5"/>`;
+      }
+    });
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${iW} ${iH}" width="${iW}" height="${iH}" style="display:block;overflow:visible;background:#f8f8f8">
+      ${cells}${dividers}${borders}
     </svg>`;
   }
   const {colsMm,rowsMm,openableGrid,ventTypeGrid}=geo;
