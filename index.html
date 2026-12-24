@@ -5545,15 +5545,15 @@ function calcCurtainWallWindow(w){
   // module cells are a casement or awning vent instead of fixed glass — see cwBodyHTML's "Openable
   // vents" picker and dsGeometry's ventTypeGrid (drives the swing-symbol drawn on the elevation). Each
   // flagged cell is priced as its own tiny standalone casement/awning window: its own Outer frame +
-  // Shutter sash aluminium (the SAME Outer/Shutter sections an ordinary window uses, each vent its own
-  // addCwSec call since vent sizes vary), plus its own hardware/accessories pulled from the SAME
-  // admin-configured "Casement & Awning Hardware" table (DB.rates.casementHardware[series]) an ordinary
-  // casement/awning window already uses — evaluated per vent via evalVentHwQty using that vent's own
-  // perimeter/area (shutter_count fixed at 1 per vent) — then added individually to this window's own
-  // hw[] below (NOT pooled into one line, so a multi-vent window's hardware breakdown shows per vent).
-  // Bracket/connector-style hardware the admin prices as a flat count rather than a casement-style
-  // formula can still be added via the existing Curtain Wall Hardware table using casement_vent_count/
-  // awning_vent_count/vent_count/vent_perimeter_ft below.
+  // Shutter sash aluminium (the SAME Outer/Shutter sections an ordinary window uses), plus its own
+  // hardware/accessories pulled from the SAME admin-configured "Casement & Awning Hardware" table
+  // (DB.rates.casementHardware[series]) an ordinary casement/awning window already uses — evaluated
+  // per vent via evalVentHwQty using that vent's own perimeter/area (shutter_count fixed at 1 per
+  // vent). Outer/Shutter aluminium is pooled into ONE line each for the whole window (total rft, total
+  // amount) rather than one line per vent — a window with many same-size vents was printing the exact
+  // same "Outer ... / Shutter ..." line over and over, which read as a mistake rather than a cut list.
+  // Hardware stays broken out per vent below (NOT pooled), since each vent's own hardware cost is
+  // useful to see individually and formulas can give different vents different quantities.
   const cwVents=w.cwVents||{};
   let casementVentCount=0, awningVentCount=0, ventPerimeterFt=0;
   cols.forEach((colW,ci)=>{ rows.forEach((rowH,ri)=>{
@@ -5562,8 +5562,6 @@ function calcCurtainWallWindow(w){
     if(t==='casement') casementVentCount++; else awningVentCount++;
     const vOW=colW/FT_MM, vOH=rowH/FT_MM, vPerim=2*(vOW+vOH), vArea=vOW*vOH;
     ventPerimeterFt+=vPerim;
-    addCwSec('Outer','Outer',vPerim);
-    addCwSec('Shutter','Shutter',vPerim);
     const vKw={outer_perim:vPerim,shutter_perim:vPerim,outer_area:vArea,shutter_area:vArea,
       outer_height:vOH,outer_width:vOW,shutter_height:vOH,shutter_width:vOW,shutter_count:1,
       net_perim:0,net_area:0,net_height:0,net_width:0,net_count:0,hinge_qty:0,divider_qty:0,
@@ -5575,6 +5573,10 @@ function calcCurtainWallWindow(w){
       if(q>0) hw.push({label:(item.name||'')+' ('+(t==='casement'?'Casement':'Awning')+' vent C'+(ci+1)+'·R'+(rows.length-ri)+')',qty:+q.toFixed(2),rate,unit:item.unit||'pc',amount:q*rate,note:''});
     });
   }); });
+  // One pooled Outer line + one pooled Shutter line for ALL vents combined (total rft, total amount),
+  // not one pair per vent — see the comment above the vent loop.
+  addCwSec('Outer','Outer',ventPerimeterFt);
+  addCwSec('Shutter','Shutter',ventPerimeterFt);
   const aluminium=sec.reduce((s,x)=>s+x.amount,0);
   // Bracket/connector hardware is priced per piece through its own fully-editable Curtain Wall
   // Hardware table (DB.rates.curtainWallHardware[series] = [{name,qty,unit,rate}]), not through the
