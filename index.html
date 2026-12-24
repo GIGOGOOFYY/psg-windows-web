@@ -8933,7 +8933,7 @@ function cellGlyphMarkup(ix,iy,icw,ich,open,wtype,ci,outsideView,showHandle,nCol
     g+=`<line x1="${cx}" y1="${iy}" x2="${ix}" y2="${iy+ich}" stroke="#222" stroke-width="1" pointer-events="none"/>
       <line x1="${cx}" y1="${iy}" x2="${ix+icw}" y2="${iy+ich}" stroke="#222" stroke-width="1" pointer-events="none"/>`;
     // Centered horizontally, sitting near the bottom edge — clear of both fan-line corner endpoints.
-    g+=handleGlyphSVG(cx, iy+ich-handleH*1.1, handleH, !!outsideView);
+    if(showHandle) g+=handleGlyphSVG(cx, iy+ich-handleH*1.1, handleH, !!outsideView);
   } else {
     const hingeLeft=(ci%2===0);
     // Pivot at the hinge edge's midpoint (left-mid or right-mid), fanning out to the two opposite
@@ -8943,7 +8943,7 @@ function cellGlyphMarkup(ix,iy,icw,ich,open,wtype,ci,outsideView,showHandle,nCol
       : `<line x1="${ix+icw}" y1="${cy}" x2="${ix}" y2="${iy}" stroke="#222" stroke-width="1" pointer-events="none"/><line x1="${ix+icw}" y1="${cy}" x2="${ix}" y2="${iy+ich}" stroke="#222" stroke-width="1" pointer-events="none"/>`;
     // Handle sits on the edge opposite the hinge, at mid-height, close to the edge (the fan lines
     // converge at the corners now, not along this edge, so there's no overlap to avoid here).
-    g+=handleGlyphSVG(hingeLeft? ix+icw*0.88 : ix+icw*0.12, cy-handleH/2, handleH, !!outsideView);
+    if(showHandle) g+=handleGlyphSVG(hingeLeft? ix+icw*0.88 : ix+icw*0.12, cy-handleH/2, handleH, !!outsideView);
   }
   return g;
 }
@@ -9306,7 +9306,13 @@ function elevationSVG(geo,iW,iH){
       const open=(openableGrid[r]&&openableGrid[r][c])||false;
       const inset=1.5;
       const ix=x0+inset, iy=y0+inset, icw=Math.max(1,cw-2*inset), ich=Math.max(1,ch-2*inset);
-      const showHandle=slideHandleCols ? slideHandleCols.has(c) : true;
+      // Curtain Wall vents: no handle glyph in the Design Summary elevation. A vent's handle is priced
+      // in Hardware & Accessories (see calcCurtainWallWindow's per-vent Casement & Awning Hardware
+      // lines) same as any ordinary casement/awning window's handle already is, but unlike a standalone
+      // window a curtain wall can have many small vents on one drawing — the handle glyph at that
+      // drawing scale added clutter without adding information already shown elsewhere. Every other
+      // wtype (plain casement/awning/sliding) keeps its existing handle glyph unchanged.
+      const showHandle=slideHandleCols ? slideHandleCols.has(c) : !ventTypeGrid;
       // A curtain wall mixes fixed cells with individually-flagged casement/awning vents, so the swing
       // symbol must be picked per cell (ventTypeGrid) rather than from the window's one overall wtype —
       // every other wtype has no ventTypeGrid and falls back to the old single-wtype behaviour.
