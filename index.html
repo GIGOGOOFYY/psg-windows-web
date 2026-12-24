@@ -5460,6 +5460,15 @@ function cwSlabLines(w){
 // chosen directly on the quotation's "Curtain Wall Type" field, per window (no system-wide Rates
 // setting any more — a window that hasn't been set explicitly simply defaults to 'stick').
 function cwEffectiveType(w){ return w.cwType==='structural'?'structural':'stick'; }
+// Raking / sloped top-edge helpers: cwTopCuts returns the per-column top-row height overrides (mm);
+// cwEffTopH returns the effective top-row height for a given column (uses override when > 0, else
+// normal rows[0]); cwColHeight returns the total height of one column (sum of all rows, substituting
+// the per-column top-row height for rows[0]).
+function cwTopCuts(w){ return (w.cwTopCut||[]).map(v=>num(v)||0); }
+function cwEffTopH(rows,topCuts,ci){ const c=topCuts[ci]; return (c>0)?c:rows[0]; }
+function cwColHeight(rows,topCuts,ci){
+  let h=0; for(let ri=0;ri<rows.length;ri++) h+=(ri===0?cwEffTopH(rows,topCuts,ci):rows[ri]); return h;
+}
 // evalVentHwQty: a standalone copy of calcWindow's own qty-formula grammar (keyword[*multiplier] terms
 // summed with +/- signs, plus the "<keyword><op><number>?<true>:<false>" conditional form), but taking
 // a plain {keyword:value} lookup instead of closures over one window's OH/OW/etc — so it can be run
@@ -5504,10 +5513,17 @@ function evalVentHwQty(qty,kw){
 }
 function calcCurtainWallWindow(w){
   const cols=cwCols(w), rows=cwRows(w);
+  const topCuts=cwTopCuts(w);
   const nCols=cols.length, nRows=rows.length, mullionCount=nCols+1, lineCount=nRows+1;
   const transomSegCount=nCols*lineCount;
-  const widthMm=cols.reduce((a,b)=>a+b,0), heightMm=rows.reduce((a,b)=>a+b,0);
-  const OW=widthMm/FT_MM, OH=heightMm/FT_MM, area=OW*OH;
+  const widthMm=cols.reduce((a,b)=>a+b,0);
+  // Per-column heights (mm) and the max among them — for raking, columns have different heights
+  const colHtsMm=cols.map((_,ci)=>cwColHeight(rows,topCuts,ci));
+  const maxColHtMm=Math.max(...colHtsMm);
+  const heightMm=maxColHtMm;
+  const OW=widthMm/FT_MM, OH=maxColHtMm/FT_MM;
+  // Raking area: sum of per-column rectangles (colW × colH), not simply OW×OH
+  const area=cols.reduce((s,cw,ci)=>s+(cw/FT_MM)*(colHtsMm[ci]/FT_MM),0);
   const series=w.series, width=w.width, finish=w.finish||'Natural', glazing=w.glazing||'Single';
   const sec=[],hw=[];
   const addCwSec=(label,section,lengthFt)=>{
@@ -5517,7 +5533,15 @@ function calcCurtainWallWindow(w){
     const rate=partRate(part,finish);
     sec.push({label,section,options,part:part?part.part:'—',width:part?part.width:'',length:+lengthFt.toFixed(2),unit:'rft',rate,amount:lengthFt*rate});
   };
-  addCwSec('CW Mullion','CW Mullion',mullionCount*OH);
+  // Each vertical mullion's height is the taller of the two columns it borders (edge mullions use the
+  // single adjacent column's height). Sum all mullion heights for the total CW Mullion run.
+  let mullionRunFt=0;
+  for(let mi=0;mi<mullionCount;mi++){
+    const leftH=mi>0?colHtsMm[mi-1]:0;
+    const rightH=mi<nCols?colHtsMm[mi]:0;
+    mullionRunFt+=Math.max(leftH,rightH)/FT_MM;
+  }
+  addCwSec('CW Mullion','CW Mullion',mullionRunFt);
   addCwSec('CW Transom','CW Transom',lineCount*OW);
   // Cover Plate / Pressure Plate (stick-type) and U-Insert (structural glazing) all run the full
   // length of EVERY mullion and transom, same as the structural box section itself — one piece
@@ -5526,7 +5550,7 @@ function calcCurtainWallWindow(w){
   // section: leave it untagged (no Part ticked for that section under this series) and it's simply
   // skipped, so a Stick-type project tags Cover Plate + Pressure Plate and leaves U-Insert alone,
   // while a Structural Glazing project tags Cover Plate + U-Insert and leaves Pressure Plate alone.
-  const memberRunFt=mullionCount*OH+lineCount*OW;
+  const memberRunFt=mullionRunFt+lineCount*OW;
   addCwSec('Cover Plate','Cover Plate',memberRunFt);
   // Only ONE of Pressure Plate (stick/captured) / U-Insert (structural glazing) ever prices on a given
   // window — which one is decided by cwEffectiveType(w) (the per-window override picked on the
@@ -5560,7 +5584,9 @@ function calcCurtainWallWindow(w){
     const t=cwVents[ri+'_'+ci];
     if(t!=='casement'&&t!=='awning') return;
     if(t==='casement') casementVentCount++; else awningVentCount++;
-    const vOW=colW/FT_MM, vOH=rowH/FT_MM, vPerim=2*(vOW+vOH), vArea=vOW*vOH;
+    // For top row (ri===0) use per-column effective height; other rows unchanged
+    const effH=ri===0?cwEffTopH(rows,topCuts,ci):rowH;
+    const vOW=colW/FT_MM, vOH=effH/FT_MM, vPerim=2*(vOW+vOH), vArea=vOW*vOH;
     ventPerimeterFt+=vPerim;
     const vKw={outer_perim:vPerim,shutter_perim:vPerim,outer_area:vArea,shutter_area:vArea,
       outer_height:vOH,outer_width:vOW,shutter_height:vOH,shutter_width:vOW,shutter_count:1,
@@ -5583,7 +5609,12 @@ function calcCurtainWallWindow(w){
   // aluminium profile parts catalogue — these aren't profile cuts, so there's no width/finish-based
   // part to pick, just a name/formula/unit/rate the admin can add, delete or reformula freely.
   const stockLenFt=Math.max(1,num(w.cwStockLen)||20);
-  const splicesPerMullion=Math.max(0,Math.ceil(OH/stockLenFt)-1);
+  // Per-mullion splice count — each mullion has its own height (raking), so total splices summed
+  let totalSplices=0;
+  for(let mi=0;mi<mullionCount;mi++){
+    const mh=(mi>0?colHtsMm[mi-1]:0); const mr=(mi<nCols?colHtsMm[mi]:0);
+    totalSplices+=Math.max(0,Math.ceil((Math.max(mh,mr)/FT_MM)/stockLenFt)-1);
+  }
   const slabLineCount=cwSlabLines(w).filter(Boolean).length;
   // Fixed geometry keywords every Curtain Wall Hardware qty formula can use, plus — chained, in list
   // order — any EARLIER row's own name in the same list (normalized to snake_case) as a live reference
@@ -5595,7 +5626,7 @@ function calcCurtainWallWindow(w){
     line_count:lineCount,
     straight_mullion_count:Math.max(0,mullionCount-2),
     transom_seg_count:transomSegCount,
-    splice_count:splicesPerMullion*mullionCount,
+    splice_count:totalSplices,
     slab_count:mullionCount*slabLineCount,
     outer_height:OH,
     outer_width:OW,
@@ -5665,7 +5696,7 @@ function calcCurtainWallWindow(w){
         hw.push({label:`Glass — ${w.glassOuter||'Clear'} ${w.glassOuterThk||''} (outer) (Fixed ×${cellCount})`,qty:half,rate:glassRate(w.glassOuter,w.glassOuterThk),unit:'Sft',amount:half*glassRate(w.glassOuter,w.glassOuterThk),note:''});
         hw.push({label:`Glass — ${w.glassInner||'Clear'} ${w.glassInnerThk||''} (inner) (Fixed ×${cellCount})`,qty:half,rate:glassRate(w.glassInner,w.glassInnerThk),unit:'Sft',amount:half*glassRate(w.glassInner,w.glassInnerThk),note:''});
       }
-      let perimFt=0; rows.forEach(rh=>cols.forEach(cw=>{ perimFt+=2*((cw/FT_MM)+(rh/FT_MM)); }));
+      let perimFt=0; rows.forEach((rh,ri)=>cols.forEach((cw,ci)=>{ const h=ri===0?cwEffTopH(rows,topCuts,ci):rh; perimFt+=2*((cw/FT_MM)+(h/FT_MM)); }));
       perimFt=+perimFt.toFixed(2);
       if(perimFt>0) hw.push({label:`Spacer — ${w.spacer||''}`,qty:perimFt,rate:spacerRate(w.spacer),unit:'rft',amount:perimFt*spacerRate(w.spacer),note:''});
     } else {
@@ -5693,36 +5724,43 @@ function calcCurtainWallWindow(w){
     lineTotal:withProfit*qty, perSqft:area?withProfit/area:0};
 }
 function prodGroupsCurtainWall(w){
-  const cols=cwCols(w), rows=cwRows(w);
+  const cols=cwCols(w), rows=cwRows(w), topCuts=cwTopCuts(w);
   const nCols=cols.length, nRows=rows.length, mullionCount=nCols+1, lineCount=nRows+1;
   const qty=num(w.qty)||1, series=w.series, width=w.width, glazing=w.glazing||'Single';
   const groups=[];
   const g=(name,part,pieces)=>{ const pf=pieces.filter(p=>p.len>0&&p.cnt>0); if(pf.length) groups.push({name,part,pieces:pf}); };
   const pickFor=(sec)=>pickPart(series,sec,width,(w.picks||{})[sec],glazing,0,null);
   const partOf=(sec)=>{ const p=pickFor(sec); return p?p.part+(p.width?(' '+p.width):''):''; };
-  const heightMm=rows.reduce((a,b)=>a+b,0), widthMm=cols.reduce((a,b)=>a+b,0);
-  if(series&&hasSection(series,'CW Mullion',null)) g('CW Mullion',partOf('CW Mullion'),[{len:Math.ceil(heightMm),cnt:mullionCount*qty}]);
+  const colHtsMm=cols.map((_,ci)=>cwColHeight(rows,topCuts,ci));
+  const widthMm=cols.reduce((a,b)=>a+b,0);
+  // CW Mullion: each vertical mullion is cut to the height of the taller adjacent column — pool by
+  // exact length so identical-height mullions consolidate into one cut-list line.
+  if(series&&hasSection(series,'CW Mullion',null)){
+    const mTally={};
+    for(let mi=0;mi<mullionCount;mi++){
+      const lh=mi>0?colHtsMm[mi-1]:0; const rh=mi<nCols?colHtsMm[mi]:0;
+      const len=Math.ceil(Math.max(lh,rh));
+      mTally[len]=(mTally[len]||0)+1;
+    }
+    g('CW Mullion',partOf('CW Mullion'),Object.keys(mTally).map(l=>({len:+l,cnt:mTally[l]*qty})));
+  }
   if(series&&hasSection(series,'CW Transom',null)) g('CW Transom',partOf('CW Transom'),[{len:Math.ceil(widthMm),cnt:lineCount*qty}]);
-  // Cover Plate / Pressure Plate / U-Insert each run alongside every mullion AND every transom — one
-  // piece per member, cut to that member's own length — same two-piece-length shape as the structural
-  // sections above, just pooled under the one section name each is tagged with. Which of Pressure
-  // Plate/U-Insert cuts follows the same per-window cwEffectiveType() decision calcCurtainWallWindow
-  // prices under, so the cut list never lists a plate that wasn't actually priced on this window.
+  // Cover Plate / Pressure Plate / U-Insert: same per-mullion height pooling + transom-width pieces
   ['Cover Plate', cwEffectiveType(w)==='structural'?'U-Insert':'Pressure Plate'].forEach(sec=>{
-    if(series&&hasSection(series,sec,null)) g(sec,partOf(sec),[
-      {len:Math.ceil(heightMm),cnt:mullionCount*qty},
-      {len:Math.ceil(widthMm),cnt:lineCount*qty}
-    ]);
+    if(!(series&&hasSection(series,sec,null))) return;
+    const mTally={};
+    for(let mi=0;mi<mullionCount;mi++){
+      const lh=mi>0?colHtsMm[mi-1]:0; const rh=mi<nCols?colHtsMm[mi]:0;
+      const len=Math.ceil(Math.max(lh,rh));
+      mTally[len]=(mTally[len]||0)+1;
+    }
+    const pieces=Object.keys(mTally).map(l=>({len:+l,cnt:mTally[l]*qty}));
+    pieces.push({len:Math.ceil(widthMm),cnt:lineCount*qty});
+    g(sec,partOf(sec),pieces);
   });
-  // Cleat: one short 2" (≈51mm) stub cut per transom segment — not a full-length run — so it's its own
-  // single-length cut-list entry rather than following the Cover Plate/Pressure Plate pattern above.
   const transomSegCount=nCols*lineCount;
   if(series&&hasSection(series,'Cleat',null)) g('Cleat',partOf('Cleat'),[{len:51,cnt:transomSegCount*qty}]);
-  // Openable vents: each flagged cell gets its own Outer frame + Shutter sash — the SAME two sections
-  // an ordinary casement/awning window cuts — each with its own 4 sides (2 of the cell's width, 2 of
-  // its height), pooled by exact length across every vent so identical-size vents consolidate into one
-  // cut-list line instead of one per vent. Lengths vary cell-to-cell, so this can't reuse the g()
-  // helper's simple two-length shape above — it has to build its own length→count tally first.
+  // Vent Outer/Shutter — per-column top-row height for raking
   ['Outer','Shutter'].forEach(secName=>{
     if(!(series&&hasSection(series,secName,null))) return;
     const cwVents=w.cwVents||{};
@@ -5730,7 +5768,8 @@ function prodGroupsCurtainWall(w){
     cols.forEach((colW,ci)=>{ rows.forEach((rowH,ri)=>{
       const t=cwVents[ri+'_'+ci];
       if(t!=='casement'&&t!=='awning') return;
-      const lw=Math.ceil(colW), lh=Math.ceil(rowH);
+      const effH=ri===0?cwEffTopH(rows,topCuts,ci):rowH;
+      const lw=Math.ceil(colW), lh=Math.ceil(effH);
       tally[lw]=(tally[lw]||0)+2; tally[lh]=(tally[lh]||0)+2;
     }); });
     const pieces=Object.keys(tally).map(len=>({len:+len,cnt:tally[len]*qty}));
@@ -6676,8 +6715,8 @@ function cwRefresh(id){
   const sub=wr.querySelector('.wh .muted'); if(sub) sub.textContent=`Curtain Wall · ${esc(w.series||'—')} · ${cwCols(w).length}×${cwRows(w).length} grid · Qty ${num(w.qty)||1}`;
   wr.querySelector('.wb').innerHTML=cwBodyHTML(w);
 }
-function cwAddCol(id){ const w=findWinObj(id); w.cwCols=w.cwCols||[]; w.cwCols.push({w:1000}); cwRefresh(id); }
-function cwDelCol(id,idx){ const w=findWinObj(id); if((w.cwCols||[]).length<=1) return; w.cwCols.splice(idx,1); w.picks={}; cwRefresh(id); }
+function cwAddCol(id){ const w=findWinObj(id); w.cwCols=w.cwCols||[]; w.cwCols.push({w:1000}); if(w.cwTopCut) w.cwTopCut.push(0); cwRefresh(id); }
+function cwDelCol(id,idx){ const w=findWinObj(id); if((w.cwCols||[]).length<=1) return; w.cwCols.splice(idx,1); if(w.cwTopCut) w.cwTopCut.splice(idx,1); w.picks={}; cwRefresh(id); }
 function cwSetCol(id,idx,val){ const w=findWinObj(id); w.cwCols=w.cwCols||[]; w.cwCols[idx]=w.cwCols[idx]||{}; w.cwCols[idx].w=num(val)||0; save(); cloudSaveQuote(curr()); const r=calcWindow(w),wr=document.getElementById('wr_'+id); if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); } }
 function cwAddRow(id){ const w=findWinObj(id); w.cwRows=w.cwRows||[]; w.cwRows.push({h:1000}); cwRefresh(id); }
 function cwDelRow(id,idx){ const w=findWinObj(id); if((w.cwRows||[]).length<=1) return; w.cwRows.splice(idx,1); w.picks={}; if(w.cwSlabs) w.cwSlabs.splice(idx,1); cwRefresh(id); }
@@ -6695,6 +6734,8 @@ function cwSetVent(id,r,c,type){ const w=findWinObj(id); w.cwVents=w.cwVents||{}
 // default). See cwEffectiveType() — this is read by calcCurtainWallWindow/prodGroupsCurtainWall to
 // decide Pressure Plate vs U-Insert for THIS window specifically.
 function cwSetType(id,val){ const w=findWinObj(id); w.cwType=(val==='structural')?'structural':'stick'; cwRefresh(id); }
+function cwToggleRaking(id,on){ const w=findWinObj(id); if(on){ w._rakingOpen=true; if(!w.cwTopCut||!w.cwTopCut.length) w.cwTopCut=(w.cwCols||[{w:1000}]).map(()=>0); } else { delete w.cwTopCut; delete w._rakingOpen; } cwRefresh(id); }
+function cwSetTopCut(id,ci,val){ const w=findWinObj(id); w.cwTopCut=w.cwTopCut||[]; w.cwTopCut[ci]=num(val)||0; save(); cloudSaveQuote(curr()); const r=calcWindow(w),wr=document.getElementById('wr_'+id); if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); } }
 function cwBodyHTML(w){
   const r=calcWindow(w), fin=!!(curr()&&curr().status==='final');
   const bind=`oninput="upd('${w.id}',this)" onchange="upd('${w.id}',this)"`;
@@ -6770,6 +6811,12 @@ function cwBodyHTML(w){
         ${slabs.map((s,li)=>`<div class="field" style="min-width:160px"><label><input type="checkbox" ${s?'checked':''} onchange="cwSetSlab('${w.id}',${li},this.checked)" style="width:auto;margin-right:6px">${li===0?'Head (top edge)':(li===slabs.length-1?'Sill (bottom edge)':'Transom line '+li)}</label>
           ${s?`<input type="number" min="0" placeholder="Slab-to-slab height (mm)" value="${((w.cwSlabHt||{})[li])||''}" onchange="cwSetSlabHt('${w.id}',${li},this.value)" style="margin-top:4px">`:''}</div>`).join('')}
       </div>
+      <div style="margin:14px 0 6px"><b style="font-size:12.5px">Raking / Sloped top edge</b> <span class="muted" style="font-size:11.5px">— override the top-row height per column to create a stepped or sloped profile. Leave blank or zero to keep the uniform top-row height for that column.</span></div>
+      <div style="margin-bottom:4px"><label><input type="checkbox" ${(w.cwTopCut||[]).some(v=>num(v)>0)?'checked':''} onchange="cwToggleRaking('${w.id}',this.checked)" style="width:auto;margin-right:6px">Enable per-column top-row height overrides</label></div>
+      ${(w.cwTopCut||[]).some(v=>num(v)>0)||w._rakingOpen?`
+      <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
+        ${cols.map((c,ci)=>`<div style="display:flex;align-items:center;gap:4px"><span class="muted" style="font-size:11px">C${ci+1}</span><input type="number" min="0" value="${((w.cwTopCut||[])[ci])||''}" style="width:80px" placeholder="${num(rows[0].h)||0}" onchange="cwSetTopCut('${w.id}',${ci},this.value)"> mm</div>`).join('')}
+      </div>`:''}
       <div style="margin:14px 0 6px"><b style="font-size:12.5px">Openable vents</b> <span class="muted" style="font-size:11.5px">— mark any module cell as a casement or awning vent instead of fixed glass. Each vent is priced like its own small casement/awning window: Outer frame + Shutter sash aluminium (pick the actual profiles under Rates → Sections Used — same Outer/Shutter tags an ordinary window uses) sized to that cell's own perimeter, plus its own hardware/accessories from the Casement &amp; Awning Hardware table. Bracket-style hardware priced as a flat count can still go through Curtain Wall Hardware using the casement_vent_count/awning_vent_count/vent_count/vent_perimeter_ft keywords.</span></div>
       <div class="row" style="flex-wrap:wrap;gap:8px">
         ${rows.map((rr,ri)=>ri).slice().reverse().map(ri=>cols.map((cc,ci)=>{
@@ -8987,7 +9034,7 @@ function dsGeometry(w){
   }
 
   // ---- columns (mm) + optional per-column cell split ----
-  let colsMm, colsTotalMm=wMm, nShOpen, columns=null, rows=null, grid=null;
+  let colsMm, colsTotalMm=wMm, nShOpen, columns=null, rows=null, grid=null, cwTopCutArr=null, cwColHts=null;
   if(isSlidingLike){
     const nSh=Math.max(1,num(w.nShutters)||2);
     const base=Math.floor(wMm/nSh), rem=wMm-base*nSh;
@@ -8999,14 +9046,14 @@ function dsGeometry(w){
     colsMm=Array.from({length:nC},(_,i)=>base+(i<rem?1:0));
     nShOpen=0;
   } else if(wtype==='curtainwall'){
-    // Real per-column widths and per-row heights from the module grid the user actually entered —
-    // never an even split like the generic Fixed-window path above, since the whole point of Curtain
-    // Wall is an uneven grid (e.g. 790/790/810/810/810mm columns). No catalogue/divider metadata
-    // applies here (there's no catalogue code — w.code is always ''), so this bypasses all of that.
     colsMm=cwCols(w);
     rowsMm=cwRows(w);
-    rowsTotalMm=rowsMm.reduce((a,b)=>a+b,0)||hMm;
-    nShOpen=0; // every panel is Fixed glass — nothing openable to draw
+    const _topCuts=cwTopCuts(w);
+    // Per-column total heights (mm) — when raking, each column may have a different top-row height
+    cwColHts=colsMm.map((_,ci)=>cwColHeight(rowsMm,_topCuts,ci));
+    cwTopCutArr=_topCuts;
+    rowsTotalMm=Math.max(...cwColHts)||rowsMm.reduce((a,b)=>a+b,0)||hMm;
+    nShOpen=0;
   } else {
     const ov=cat&&cat.layoutOverride;
     // Manual override (Catalogue → Edit Window Type → Elevation Layout Override) always wins when
@@ -9195,7 +9242,7 @@ function dsGeometry(w){
   // a 2-track slider is typically 1 handle, a 3-track 2 handles, and so on, already encoded per
   // code. The Design Summary drawing should show exactly that many handles, not one per panel.
   const handleQty=wtype==='curtainwall'?0:((w.handleQty===0||w.handleQty==='0')?0:(num(w.handleQty)||(cat&&cat.handleQty!=null?num(cat.handleQty):1)));
-  return {wMm,hMm,colsMm,rowsMm,colsTotalMm,rowsTotalMm,nCols,nRows,wtype,openableGrid,ventTypeGrid,isSlidingLike,columns,rows,grid,outsideView,openingData,handleQty};
+  return {wMm,hMm,colsMm,rowsMm,colsTotalMm,rowsTotalMm,nCols,nRows,wtype,openableGrid,ventTypeGrid,isSlidingLike,columns,rows,grid,outsideView,openingData,handleQty,cwTopCutArr,cwColHts};
 }
 // Which sliding-column indices (0-based, left to right) get a handle glyph when only `handleQty`
 // of the `nCols` panels actually carry hardware. Handles sit on the sashes nearest the center
@@ -9294,40 +9341,90 @@ function elevationSVG(geo,iW,iH){
   }
   const {colsMm,rowsMm,openableGrid,ventTypeGrid}=geo;
   const colTot=geo.colsTotalMm||geo.wMm||1, rowTot=geo.rowsTotalMm||geo.hMm||1;
+  // --- Raking detection: does the top row have per-column height overrides? ---
+  const topCuts=geo.cwTopCutArr||[];
+  const isRaking=topCuts.some(v=>v>0);
+  const colHts=geo.cwColHts||colsMm.map(()=>rowTot); // per-column total heights in mm
+  const maxColHtMm=Math.max(...colHts);
+
   const colPx=[]; { let acc=0; colsMm.forEach(mmv=>{ const cw=Math.max(1,Math.round(iW*mmv/colTot)); colPx.push({x0:acc,w:cw}); acc+=cw; });
     if(colPx.length){ const last=colPx[colPx.length-1]; last.w=Math.max(1,last.w+(iW-acc)); } }
+  // For non-raking: uniform row layout as before. For raking: rows below the top row are uniform;
+  // the top row height varies per column, so rowPx holds the uniform rows (index 1+) and each
+  // column's top-row pixel height is computed separately.
   const rowPx=[]; { let acc=0; rowsMm.forEach(mmv=>{ const ch=Math.max(1,Math.round(iH*mmv/rowTot)); rowPx.push({y0:acc,h:ch}); acc+=ch; });
     if(rowPx.length){ const last=rowPx[rowPx.length-1]; last.h=Math.max(1,last.h+(iH-acc)); } }
-  // For sliding windows, only `handleQty` of the panels actually get a handle glyph (matches the
-  // quotation's own hardware count) — pick the columns nearest the center meeting rail.
+  // Per-column top-row height in pixels (only differs when raking)
+  const topRowPxH=colsMm.map((_,ci)=>{
+    if(!isRaking) return rowPx[0]?rowPx[0].h:0;
+    const effH=topCuts[ci]>0?topCuts[ci]:rowsMm[0];
+    return Math.max(1,Math.round(iH*effH/maxColHtMm));
+  });
+  // Per-column top-row Y offset: tallest column starts at y=0; shorter columns start lower
+  const topRowY0=colsMm.map((_,ci)=>{
+    if(!isRaking) return 0;
+    return Math.max(0, Math.round(iH*(maxColHtMm-colHts[ci])/maxColHtMm));
+  });
+
   const slideHandleCols=geo.isSlidingLike ? slidingHandleColumns(colPx.length, geo.handleQty??1) : null;
   let cells='';
   for(let r=0;r<rowPx.length;r++){
     for(let c=0;c<colPx.length;c++){
-      const {x0,w:cw}=colPx[c], {y0,h:ch}=rowPx[r];
+      const {x0,w:cw}=colPx[c];
+      // Top row (r===0): use per-column height and Y offset for raking
+      const cy0= r===0 ? topRowY0[c] : (isRaking ? (topRowY0[c]+topRowPxH[c]+ rowPx.slice(1,r).reduce((a,rr)=>a+rr.h,0)) : rowPx[r].y0);
+      const ch= r===0 ? topRowPxH[c] : rowPx[r].h;
       const open=(openableGrid[r]&&openableGrid[r][c])||false;
       const inset=1.5;
-      const ix=x0+inset, iy=y0+inset, icw=Math.max(1,cw-2*inset), ich=Math.max(1,ch-2*inset);
-      // Curtain Wall vents: no handle glyph in the Design Summary elevation. A vent's handle is priced
-      // in Hardware & Accessories (see calcCurtainWallWindow's per-vent Casement & Awning Hardware
-      // lines) same as any ordinary casement/awning window's handle already is, but unlike a standalone
-      // window a curtain wall can have many small vents on one drawing — the handle glyph at that
-      // drawing scale added clutter without adding information already shown elsewhere. Every other
-      // wtype (plain casement/awning/sliding) keeps its existing handle glyph unchanged.
+      const ix=x0+inset, iy=cy0+inset, icw=Math.max(1,cw-2*inset), ich=Math.max(1,ch-2*inset);
       const showHandle=slideHandleCols ? slideHandleCols.has(c) : !ventTypeGrid;
-      // A curtain wall mixes fixed cells with individually-flagged casement/awning vents, so the swing
-      // symbol must be picked per cell (ventTypeGrid) rather than from the window's one overall wtype —
-      // every other wtype has no ventTypeGrid and falls back to the old single-wtype behaviour.
       const cellType=(ventTypeGrid&&ventTypeGrid[r]&&ventTypeGrid[r][c])||wtype;
       cells+=`<rect x="${ix}" y="${iy}" width="${icw}" height="${ich}" fill="${cellFillColor(open)}" stroke="none"/>`;
       cells+=cellGlyphMarkup(ix,iy,icw,ich,open,cellType,c,outsideView,showHandle,colPx.length);
     }
   }
   let dividers='';
-  for(let c=1;c<colPx.length;c++){ const x=colPx[c].x0; dividers+=`<line x1="${x}" y1="0" x2="${x}" y2="${iH}" stroke="#222" stroke-width="2"/>`; }
-  for(let r=1;r<rowPx.length;r++){ const y=rowPx[r].y0; dividers+=`<line x1="0" y1="${y}" x2="${iW}" y2="${y}" stroke="#222" stroke-width="2"/>`; }
+  if(isRaking){
+    // Vertical mullion lines: each mullion runs from the top of the taller adjacent column to the bottom
+    for(let c=1;c<colPx.length;c++){
+      const x=colPx[c].x0;
+      const yTop=Math.min(topRowY0[c-1], topRowY0[c]);
+      dividers+=`<line x1="${x}" y1="${yTop}" x2="${x}" y2="${iH}" stroke="#222" stroke-width="2"/>`;
+    }
+    // Horizontal transom lines (non-top): full width as before
+    for(let r=1;r<rowPx.length;r++){
+      // Each transom segment spans one column, at the same y for all since non-top rows are uniform
+      const baseY=rowPx.slice(0,r).reduce((a,rr)=>a+rr.h,0);
+      // But with raking, the y of each segment is relative to its column's top offset
+      for(let c=0;c<colPx.length;c++){
+        const segY=topRowY0[c]+topRowPxH[c]+rowPx.slice(1,r).reduce((a,rr)=>a+rr.h,0);
+        const {x0,w:cw}=colPx[c];
+        dividers+=`<line x1="${x0}" y1="${segY}" x2="${x0+cw}" y2="${segY}" stroke="#222" stroke-width="2"/>`;
+      }
+    }
+  } else {
+    for(let c=1;c<colPx.length;c++){ const x=colPx[c].x0; dividers+=`<line x1="${x}" y1="0" x2="${x}" y2="${iH}" stroke="#222" stroke-width="2"/>`;  }
+    for(let r=1;r<rowPx.length;r++){ const y=rowPx[r].y0; dividers+=`<line x1="0" y1="${y}" x2="${iW}" y2="${y}" stroke="#222" stroke-width="2"/>`; }
+  }
+  // Outer border: rectangle for uniform, stepped polygon for raking
+  let border='';
+  if(isRaking){
+    // Build a polygon that steps along the top per-column, then goes down the right side, across the bottom, up the left
+    let pts=[];
+    for(let c=0;c<colPx.length;c++){
+      const lx=colPx[c].x0, rx=lx+colPx[c].w, ty=topRowY0[c];
+      pts.push(`${lx},${ty}`);
+      pts.push(`${rx},${ty}`);
+    }
+    pts.push(`${iW},${iH}`); // bottom-right
+    pts.push(`0,${iH}`);     // bottom-left
+    border=`<polygon points="${pts.join(' ')}" fill="none" stroke="#222" stroke-width="2.5"/>`;
+  } else {
+    border=`<rect x="1" y="1" width="${iW-2}" height="${iH-2}" fill="none" stroke="#222" stroke-width="2.5"/>`;
+  }
+  // For raking, expand the viewBox to accommodate the full stepped height — iH stays the max column height
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${iW} ${iH}" width="${iW}" height="${iH}" style="display:block;overflow:visible;background:#f8f8f8">
-    <rect x="1" y="1" width="${iW-2}" height="${iH-2}" fill="none" stroke="#222" stroke-width="2.5"/>
+    ${border}
     ${cells}${dividers}
   </svg>`;
 }
