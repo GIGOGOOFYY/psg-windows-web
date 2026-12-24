@@ -6355,7 +6355,7 @@ function renderBOM(){
 function renderWindows(){
   const q=curr();
   document.getElementById('subview').innerHTML=`
-   ${QRO?'':` <div class="row no-print" style="justify-content:flex-end;margin-bottom:12px"><button class="sm" onclick="openCataloguePicker()">+ From catalogue</button><button class="green sm" onclick="addWindow()">+ Blank window</button><button class="sm" onclick="addCurtainWallWindow()">+ Curtain Wall</button></div>`}
+   ${QRO?'':` <div class="row no-print" style="justify-content:flex-end;margin-bottom:12px"><button class="sm" onclick="openCataloguePicker()">+ From catalogue</button><button class="green sm" onclick="addWindow()">+ Blank window</button></div>`}
    <div id="winList">${(q.windows||[]).map((w,i)=>winRowHTML(w,i)).join('')||'<div class="empty"><div class="big">🪟</div>No windows yet.</div>'}</div>
    <div class="card" style="margin-top:16px"><div class="bd row" style="justify-content:space-between;align-items:center">
      <div><span class="muted">Quotation total (${(q.windows||[]).length} line items)</span>
@@ -7110,9 +7110,20 @@ function renderProduction(){
 /* ---------- Catalogue ---------- */
 function renderCatalogue(){
   const cats=[...new Set(DB.rates.catalogue.map(c=>c.category))];
+  // Curtain Wall is NOT a parameterized catalogue code like every other tile here — it has no fixed
+  // OW/OH, handle qty or divider formula; its module grid (columns/rows/slab lines) is drawn fresh per
+  // quote. So it gets its own section above the real catalogue, with its own click handler
+  // (curtainWallCatClick) rather than catClick(code) — clicking it adds a blank Curtain Wall window the
+  // same way the old standalone "+ Curtain Wall" button in the quotation editor did, just reachable
+  // from here too so it's one less special case to remember.
   C().innerHTML=`<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:4px">
     <span class="muted" style="font-size:13px">${DB.rates.catalogue.length} window types in catalogue</span>
     <button class="sm green" onclick="openAddCatalogueItem()">+ Add Window Type</button></div>`
+  +`<h3 style="margin:18px 0 10px">Curtain Wall <span class="muted" style="font-weight:400">(bespoke — set per quote)</span></h3>
+    <div class="catgrid"><div class="cattile" onclick="curtainWallCatClick()">
+      <div class="ph">${elevationSVG(dsGeometry({wtype:'curtainwall',cwCols:[{w:500},{w:500}],cwRows:[{h:500},{h:500}]}),54,54)}</div>
+      <div class="cap"><b>Curtain Wall</b><div class="muted" style="font-size:11px">Module grid set per quote</div></div>
+    </div></div>`
   +cats.map(cat=>`<h3 style="margin:18px 0 10px">${cat} <span class="muted" style="font-weight:400">(${DB.rates.catalogue.filter(c=>c.category===cat).length})</span></h3>
     <div class="catgrid">${DB.rates.catalogue.filter(c=>c.category===cat).map(c=>`<div class="cattile" onclick="catClick('${c.code}')">
       <div class="ph">${catImg(c.code,c)?`<img src="${catImg(c.code,c)}">`:`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 60" width="54" height="54"><rect width="60" height="60" fill="none" stroke="#aaa" stroke-width="4"/><rect x="5" y="5" width="50" height="50" fill="#deeeff" stroke="#aaa" stroke-width="2"/><line x1="5" y1="5" x2="55" y2="55" stroke="#bbb" stroke-width="1"/></svg>`}</div>
@@ -7121,6 +7132,10 @@ function renderCatalogue(){
         <button class="ghost sm" onclick="editCatalogueItem('${c.code}')" title="Edit">✏️</button>
         <button class="ghost sm danger" onclick="deleteCatalogueItem('${c.code}')" title="Delete">✕</button>
       </div></div>`).join('')}</div>`).join('');
+}
+function curtainWallCatClick(){
+  if(CURR&&curr()){ SUB='design'; addCurtainWallWindow(); toast('Added to quotation'); go('editor'); }
+  else toast('Open or start a quotation first, then add Curtain Wall from there');
 }
 function genCatalogueCode(){
   // Generate unique PSG-XXX-NNNNN code not already in catalogue
@@ -7837,7 +7852,11 @@ function openImg(code){ const c=DB.rates.catalogue.find(x=>x.code===code);
    <div class="bd center">${catImg(c.code,c)?`<img src="${catImg(c.code,c)}" style="max-width:100%;max-height:60vh">`:'No image'}<div class="muted" style="margin-top:8px">${c.category} · Handle qty ${c.handleQty??'—'}</div></div>
    <div class="ft"><button onclick="closeModal();newQuote();addWindow('${code}')">Start a quote with this window</button></div>`); }
 function openCataloguePicker(){ showModal(`<div class="hd"><h3>Add window from catalogue</h3><button class="ghost sm" onclick="closeModal()">✕</button></div>
-   <div class="bd"><div class="catgrid">${DB.rates.catalogue.map(c=>`<div class="cattile" onclick="closeModal();SUB='design';addWindow('${c.code}');toast('Added')">
+   <div class="bd"><div class="catgrid">
+     <div class="cattile" onclick="closeModal();SUB='design';addCurtainWallWindow();toast('Added')">
+       <div class="ph">${elevationSVG(dsGeometry({wtype:'curtainwall',cwCols:[{w:500},{w:500}],cwRows:[{h:500},{h:500}]}),54,54)}</div>
+       <div class="cap"><b>Curtain Wall</b><div class="muted" style="font-size:11px">Module grid set per quote</div></div></div>
+     ${DB.rates.catalogue.map(c=>`<div class="cattile" onclick="closeModal();SUB='design';addWindow('${c.code}');toast('Added')">
      <div class="ph">${catImg(c.code,c)?`<img src="${catImg(c.code,c)}">`:'🪟'}</div><div class="cap"><b>${c.code}</b><div class="muted" style="font-size:11px">${c.category}</div></div></div>`).join('')}</div></div>`); }
 
 /* ---------- Rates ---------- */
