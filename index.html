@@ -5833,9 +5833,19 @@ function prodGroupsCurtainWall(w){
       const fullLen=Math.max(lh,rh);
       splitRun(fullLen).forEach(seg=>{ addTo(mullionTally,seg,1); addTo(coverTally,seg,1); addTo(pressureOrUTally,seg,1); });
     }
-    addTo(transomTally,Math.ceil(widthMm),lineCount);
-    addTo(coverTally,Math.ceil(widthMm),lineCount);
-    addTo(pressureOrUTally,Math.ceil(widthMm),lineCount);
+    // CW Transom / Cover Plate / Pressure Plate-or-U-Insert (transom portion): one segment per COLUMN
+    // per horizontal line — each cut to just that column's own width, not the full zone width repeated.
+    // This was the real bug behind the still-negative wastage after the mullion-split fix above: for
+    // any zone with more than one column, the old code emitted ONE piece per line at the FULL zone
+    // width (e.g. 13247mm for a 13-column, 13-metre-wide zone) — far longer than any stock bar — while
+    // only counting lineCount pieces even though transomSegCount (=nCols*lineCount, used just below for
+    // the Cleat count) already assumed nCols segments per line. Per-column segments match that existing
+    // count exactly, and splitRun (defensive) still caps any single oversized column at stockLenFt.
+    cols.forEach(colW=>{
+      for(let li=0;li<lineCount;li++){
+        splitRun(colW).forEach(seg=>{ addTo(transomTally,seg,1); addTo(coverTally,seg,1); addTo(pressureOrUTally,seg,1); });
+      }
+    });
 
     // Vent Outer/Shutter — per-column top-row height for raking, pooled across zones too
     const zVents=z.vents||{};
@@ -5852,7 +5862,7 @@ function prodGroupsCurtainWall(w){
 
   const toPieces=t=>Object.keys(t).map(l=>({len:+l,cnt:t[l]*qty}));
   if(series&&hasSection(series,'CW Mullion',null)) g('CW Mullion',partOf('CW Mullion'),toPieces(mullionTally),stockLenFt);
-  if(series&&hasSection(series,'CW Transom',null)) g('CW Transom',partOf('CW Transom'),toPieces(transomTally));
+  if(series&&hasSection(series,'CW Transom',null)) g('CW Transom',partOf('CW Transom'),toPieces(transomTally),stockLenFt);
   if(series&&hasSection(series,'Cover Plate',null)) g('Cover Plate',partOf('Cover Plate'),toPieces(coverTally),stockLenFt);
   if(series&&hasSection(series,capSec,null)) g(capSec,partOf(capSec),toPieces(pressureOrUTally),stockLenFt);
   if(series&&hasSection(series,'Cleat',null)) g('Cleat',partOf('Cleat'),toPieces(cleatTally));
