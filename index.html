@@ -5460,6 +5460,15 @@ function cwSlabLines(w){
   for(let i=0;i<n;i++){ out.push(i<src.length?!!src[i]:(i===0?false:true)); }
   return out;
 }
+// cwEffectiveType: which cap config (stick/captured vs structural glazing) applies to THIS window —
+// the per-window w.cwType override if the user picked one on the quotation, else the system's own
+// Rates-page default (customSystemMeta(series).curtainWallType). Lets two quotes on the same system
+// use different configs (e.g. the same CW-1 profile sold stick on one job, structural on another)
+// without having to flip the system-wide Rates setting back and forth between quotes.
+function cwEffectiveType(w){
+  if(w.cwType==='stick'||w.cwType==='structural') return w.cwType;
+  return customSystemMeta(w.series).curtainWallType||'stick';
+}
 function calcCurtainWallWindow(w){
   const cols=cwCols(w), rows=cwRows(w);
   const nCols=cols.length, nRows=rows.length, mullionCount=nCols+1, lineCount=nRows+1;
@@ -5486,8 +5495,14 @@ function calcCurtainWallWindow(w){
   // while a Structural Glazing project tags Cover Plate + U-Insert and leaves Pressure Plate alone.
   const memberRunFt=mullionCount*OH+lineCount*OW;
   addCwSec('Cover Plate','Cover Plate',memberRunFt);
-  addCwSec('Pressure Plate','Pressure Plate',memberRunFt);
-  addCwSec('U-Insert','U-Insert',memberRunFt);
+  // Only ONE of Pressure Plate (stick/captured) / U-Insert (structural glazing) ever prices on a given
+  // window — which one is decided by cwEffectiveType(w) (the per-window override picked on the
+  // quotation, falling back to the system's Rates-page default), not by which sections happen to be
+  // tagged in Rates. This lets a system have BOTH parts tagged (for systems sold either way) without
+  // double-pricing: the untagged-or-wrong-type one is simply never added.
+  const cwCapType=cwEffectiveType(w);
+  if(cwCapType==='stick') addCwSec('Pressure Plate','Pressure Plate',memberRunFt);
+  if(cwCapType==='structural') addCwSec('U-Insert','U-Insert',memberRunFt);
   // Cleat is a genuine aluminium cut (CW2H small / CW1A LN "Big Cleat 2" / CW2G very-big, etc. — pick
   // whichever this system uses, same multi-part dropdown as any other section), but unlike Cover
   // Plate/Pressure Plate it's NOT a full-length run alongside each member: only a short 2" stub is cut
@@ -5637,8 +5652,10 @@ function prodGroupsCurtainWall(w){
   if(series&&hasSection(series,'CW Transom',null)) g('CW Transom',partOf('CW Transom'),[{len:Math.ceil(widthMm),cnt:lineCount*qty}]);
   // Cover Plate / Pressure Plate / U-Insert each run alongside every mullion AND every transom — one
   // piece per member, cut to that member's own length — same two-piece-length shape as the structural
-  // sections above, just pooled under the one section name each is tagged with.
-  ['Cover Plate','Pressure Plate','U-Insert'].forEach(sec=>{
+  // sections above, just pooled under the one section name each is tagged with. Which of Pressure
+  // Plate/U-Insert cuts follows the same per-window cwEffectiveType() decision calcCurtainWallWindow
+  // prices under, so the cut list never lists a plate that wasn't actually priced on this window.
+  ['Cover Plate', cwEffectiveType(w)==='structural'?'U-Insert':'Pressure Plate'].forEach(sec=>{
     if(series&&hasSection(series,sec,null)) g(sec,partOf(sec),[
       {len:Math.ceil(heightMm),cnt:mullionCount*qty},
       {len:Math.ceil(widthMm),cnt:lineCount*qty}
@@ -6619,6 +6636,10 @@ function cwSetVent(id,r,c,type){ const w=findWinObj(id); w.cwVents=w.cwVents||{}
   if(type) w.cwVents[k]=type; else delete w.cwVents[k];
   cwRefresh(id);
 }
+// cwSetType: per-window override of Curtain Wall Type ('' clears back to the system's Rates-page
+// default). See cwEffectiveType() — this is read by calcCurtainWallWindow/prodGroupsCurtainWall to
+// decide Pressure Plate vs U-Insert for THIS window specifically.
+function cwSetType(id,val){ const w=findWinObj(id); if(val==='stick'||val==='structural') w.cwType=val; else delete w.cwType; cwRefresh(id); }
 function cwBodyHTML(w){
   const r=calcWindow(w), fin=!!(curr()&&curr().status==='final');
   const bind=`oninput="upd('${w.id}',this)" onchange="upd('${w.id}',this)"`;
@@ -6641,6 +6662,16 @@ function cwBodyHTML(w){
      <div class="field"><label>Profile width</label><select data-k="width" ${bind}>${optBlank(widths,w.width)}</select></div>
      <div class="field"><label>Finish</label><select data-k="finish" ${bind}>${opt(SEED.finishes,w.finish||'Natural')}</select></div>
      <div class="field"><label>Mullion stock length</label><select data-k="cwStockLen" ${bind}>${optBlank(stockLens,w.cwStockLen)}</select></div>
+   </div>
+   <div class="f4" style="margin-top:-4px">
+     <div class="field">
+       <label>Curtain Wall Type${w.cwType?'':' <span class="muted" style="font-weight:400">(default)</span>'}</label>
+       <select onchange="cwSetType('${w.id}',this.value)">
+         <option value="" ${!w.cwType?'selected':''}>Default — ${customSystemMeta(w.series||'').curtainWallType==='structural'?'Structural Glazing':'Stick / Captured'}</option>
+         <option value="stick" ${w.cwType==='stick'?'selected':''}>Stick / Captured (Cover Plate + Pressure Plate)</option>
+         <option value="structural" ${w.cwType==='structural'?'selected':''}>Structural Glazing (Cover Plate + U-Insert)</option>
+       </select>
+     </div>
    </div>
    ${noRate?`<div class="chip a" style="margin-bottom:10px">⚠ ${esc(w.series)} has no profile rates — aluminium/brackets will price as Rs 0. Add rates for this series (CW Mullion/CW Transom/Bracket A/Bracket B/Cleat C/Splice D1/Slab Anchor D2) in the Rates screen.</div>`:''}
    <div class="f4">
@@ -8167,24 +8198,24 @@ function renderSysTable(){
   // Corner + Curtain Wall; every ordinary system sees everything else, and never those two.
   const sysIsCurtainWall=(customSystemMeta(sys).wtypes||[]).includes('curtainwall');
   // Stick/Captured curtain wall caps the glass with a Cover Plate + Pressure Plate; Structural Glazing
-  // instead caps it with (the same) Cover Plate + a U-Insert — never both pairs on the same system, so
-  // whichever one doesn't apply is hidden from Sections Used entirely rather than left as a checkbox an
-  // admin could tick by mistake. Defaults to 'stick' for any curtain-wall system created before this
-  // field existed (same engineering assumption calcCurtainWallWindow already silently prices under).
+  // instead caps it with (the same) Cover Plate + a U-Insert. The two are NOT mutually exclusive here
+  // any more: both Pressure Plate and U-Insert stay visible/tickable for every Curtain-Wall-tagged
+  // system, because a system can legitimately be sold either way on different jobs — tag whichever
+  // real part(s) exist for each. Which one actually prices on a given quotation is now decided per
+  // WINDOW on the quotation itself (see the "Curtain Wall Type" field on the Curtain Wall window card,
+  // cwEffectiveType()), not by hiding a checkbox here. This dropdown only sets this system's DEFAULT —
+  // what a new window on this system starts as until the quote overrides it. Defaults to 'stick' for
+  // any curtain-wall system created before this field existed.
   const cwType=sysIsCurtainWall?(customSystemMeta(sys).curtainWallType||'stick'):null;
   const secGroups=SEC_GROUPS.filter(([grp])=>{
     const isCwFamily=grp==='Curtain Wall'||grp==='Corner';
     return sysIsCurtainWall?isCwFamily:!isCwFamily;
-  }).map(([grp,members])=>{
-    if(grp!=='Curtain Wall') return [grp,members];
-    const hide=cwType==='structural'?'Pressure Plate':'U-Insert';
-    return [grp,members.filter(m=>m!==hide)];
   });
   // Stick/Structural Glazing toggle — only shown for a Curtain-Wall-tagged system, right under the
   // System selector so it's clearly visible and editable at any time (not just at +New System time).
   const cwTypeEl=document.getElementById('cwTypeRow');
-  if(cwTypeEl) cwTypeEl.innerHTML=sysIsCurtainWall?`<div class="field" style="max-width:320px;margin-bottom:10px">
-    <label>Curtain Wall Type</label>
+  if(cwTypeEl) cwTypeEl.innerHTML=sysIsCurtainWall?`<div class="field" style="max-width:360px;margin-bottom:10px">
+    <label>Curtain Wall Type <span class="muted" style="font-weight:400">(default for new windows on this system — can be overridden per window on the quotation)</span></label>
     <select onchange="setCwSystemType('${jsq(sys)}',this.value)">
       <option value="stick" ${cwType==='stick'?'selected':''}>Stick / Captured (Cover Plate + Pressure Plate)</option>
       <option value="structural" ${cwType==='structural'?'selected':''}>Structural Glazing (Cover Plate + U-Insert)</option>
