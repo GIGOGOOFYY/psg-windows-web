@@ -6845,7 +6845,12 @@ function cwDelZone(id,zi){
 function cwZAddCol(id,zi){ const w=findWinObj(id); const z=w.cwZones[zi]; z.cols=z.cols||[]; z.cols.push({w:1000}); if(z.topCut) z.topCut.push(0); cwRefresh(id); }
 function cwZDelCol(id,zi,idx){ const w=findWinObj(id); const z=w.cwZones[zi]; if((z.cols||[]).length<=1) return; z.cols.splice(idx,1); if(z.topCut) z.topCut.splice(idx,1); w.picks={}; cwRefresh(id); }
 function cwZSetCol(id,zi,idx,val){ const w=findWinObj(id); const z=w.cwZones[zi]; z.cols=z.cols||[]; z.cols[idx]=z.cols[idx]||{}; z.cols[idx].w=num(val)||0; save(); cloudSaveQuote(curr()); const r=calcWindow(w),wr=document.getElementById('wr_'+id); if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); } }
-function cwZAddRow(id,zi){ const w=findWinObj(id); const z=w.cwZones[zi]; z.rows=z.rows||[]; z.rows.push({h:1000}); cwRefresh(id); }
+// Same top-to-bottom storage / reversed-display convention as cwAddRow above, scoped to one zone.
+function cwZAddRow(id,zi){
+  const w=findWinObj(id); const z=w.cwZones[zi]; z.rows=z.rows||[]; z.rows.unshift({h:1000});
+  if(z.slabs) z.slabs.splice(1,0,false);
+  cwRefresh(id);
+}
 function cwZDelRow(id,zi,idx){ const w=findWinObj(id); const z=w.cwZones[zi]; if((z.rows||[]).length<=1) return; z.rows.splice(idx,1); w.picks={}; if(z.slabs) z.slabs.splice(idx,1); cwRefresh(id); }
 function cwZSetRow(id,zi,idx,val){ const w=findWinObj(id); const z=w.cwZones[zi]; z.rows=z.rows||[]; z.rows[idx]=z.rows[idx]||{}; z.rows[idx].h=num(val)||0; save(); cloudSaveQuote(curr()); const r=calcWindow(w),wr=document.getElementById('wr_'+id); if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); } }
 function cwZSetSlab(id,zi,lineIdx,checked){ const w=findWinObj(id); const z=w.cwZones[zi]; z.slabs=zSlabLines(z); z.slabs[lineIdx]=!!checked; cwRefresh(id); }
@@ -6925,7 +6930,21 @@ function cwRefresh(id){
 function cwAddCol(id){ const w=findWinObj(id); w.cwCols=w.cwCols||[]; w.cwCols.push({w:1000}); if(w.cwTopCut) w.cwTopCut.push(0); cwRefresh(id); }
 function cwDelCol(id,idx){ const w=findWinObj(id); if((w.cwCols||[]).length<=1) return; w.cwCols.splice(idx,1); if(w.cwTopCut) w.cwTopCut.splice(idx,1); w.picks={}; cwRefresh(id); }
 function cwSetCol(id,idx,val){ const w=findWinObj(id); w.cwCols=w.cwCols||[]; w.cwCols[idx]=w.cwCols[idx]||{}; w.cwCols[idx].w=num(val)||0; save(); cloudSaveQuote(curr()); const r=calcWindow(w),wr=document.getElementById('wr_'+id); if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); } }
-function cwAddRow(id){ const w=findWinObj(id); w.cwRows=w.cwRows||[]; w.cwRows.push({h:1000}); cwRefresh(id); }
+// cwRows is stored top-to-bottom in the array (index 0 = topmost row — see cwColHeight/cwEffTopH,
+// which treat rows[0] as the top row for raking), but the Rows UI below displays it reversed so the
+// user can read/type "bottom → top" as R1, R2, ... (see the "Display-only reversal" comment in the Rows
+// render block). A brand-new row is meant to land as the new LAST (topmost) displayed row, which means
+// it must go at the FRONT of the actual array — unshift, not push. Pushing (the old behavior) silently
+// added it as the array's last entry, which displays as R1 (the bottom), shoving every existing row's
+// size up by one R-number and its own slab-line flag out of sync with the line it used to represent.
+function cwAddRow(id){
+  const w=findWinObj(id); w.cwRows=w.cwRows||[]; w.cwRows.unshift({h:1000});
+  // Keep the existing head flag (index 0) as the head of the new topmost row, and insert a fresh
+  // (unflagged) line for the new boundary between the new row and the old top row — everything below
+  // that keeps its old flag, now one line-index further down, matching the row it already described.
+  if(w.cwSlabs) w.cwSlabs.splice(1,0,false);
+  cwRefresh(id);
+}
 function cwDelRow(id,idx){ const w=findWinObj(id); if((w.cwRows||[]).length<=1) return; w.cwRows.splice(idx,1); w.picks={}; if(w.cwSlabs) w.cwSlabs.splice(idx,1); cwRefresh(id); }
 function cwSetRow(id,idx,val){ const w=findWinObj(id); w.cwRows=w.cwRows||[]; w.cwRows[idx]=w.cwRows[idx]||{}; w.cwRows[idx].h=num(val)||0; save(); cloudSaveQuote(curr()); const r=calcWindow(w),wr=document.getElementById('wr_'+id); if(wr){ const hdr=wr.querySelector('.wh .right'); if(hdr) hdr.innerHTML=`<div style="font-weight:800">${money(r.lineTotal)}</div><div class="muted" style="font-size:11px">${money(r.perSqft)}/sqft</div>`; const bd=wr.querySelector('.bd-wrap'); if(bd) bd.innerHTML=breakdownHTML(r,id); } }
 function cwSetSlab(id,lineIdx,checked){ const w=findWinObj(id); const n=cwRows(w).length+1; w.cwSlabs=cwSlabLines(w); w.cwSlabs[lineIdx]=!!checked; cwRefresh(id); }
